@@ -58,4 +58,34 @@ GUIDES = {
 def guide(kind: str) -> dict:
     if kind not in GUIDES:
         raise HarnessError(f"unknown verification kind {kind!r}")
+    return GUIDES[kind]
+
+
+def verify_visual_artifact(
+    artifact_path: str | object,
+    required_markers: list[str] | None = None,
+    min_bytes: int = 128,
+) -> dict:
+    """Code-driven structural verification for generated visual/SVG/raster artifacts."""
+    from pathlib import Path
+
+    path = Path(str(artifact_path))
+    if not path.is_file():
+        return {"passed": False, "reason": "missing_file", "path": str(path)}
+    data = path.read_bytes()
+    if len(data) < min_bytes:
+        return {"passed": False, "reason": "too_small", "bytes": len(data), "min_bytes": min_bytes}
+
+    suffix = path.suffix.lower()
+    if suffix == ".svg":
+        text = data.decode("utf-8", errors="replace")
+        if "<svg" not in text.lower() or "</svg>" not in text.lower():
+            return {"passed": False, "reason": "invalid_svg_structure"}
+        missing = [m for m in (required_markers or []) if m not in text]
+        if missing:
+            return {"passed": False, "reason": "missing_markers", "missing": missing}
+    elif suffix == ".png" and not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return {"passed": False, "reason": "invalid_png_header"}
+
+    return {"passed": True, "reason": "ok", "bytes": len(data), "path": str(path)}
     return {"kind": kind, **GUIDES[kind]}

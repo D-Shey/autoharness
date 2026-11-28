@@ -254,3 +254,21 @@ def format_peer_challenge_report(res: dict[str, Any]) -> str:
             icon = "✅ Overruled" if ev["outcome"] == "overruled" else "❌ Upheld"
             lines.append(f"- **[{ev['claim_id']}] {icon}:** {ev['rationale']}")
     return "\n".join(lines)
+
+
+def build_qa_handoff_packet(
+    component: str,
+    artifacts: list[str],
+    verification_passed: bool,
+    inputs_digest: str | None = None,
+    notes: str = "",
+) -> dict[str, Any]:
+    """Build a standardized QA handoff packet from implementer to critic (Koujou/itv-calidad)."""
+    return {
+        "component": component,
+        "artifacts": list(artifacts),
+        "verification_passed": bool(verification_passed),
+        "inputs_digest": inputs_digest,
+        "ready_for_critic": bool(verification_passed and artifacts),
+        "notes": notes,
+    }

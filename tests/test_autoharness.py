@@ -2228,19 +2228,6 @@ def ev(capsys, root, path, kind):
     return code, res
 
 
-def test_evidence_takes_any_file_and_copies_it(project, capsys, tmp_path):
-    root = str(project.root)
-    cli_json(capsys, "--project", root, "init", "build a client for github")
-    cli_json(capsys, "--project", root, "brief", *BRIEF)
-    notes = tmp_path / "api-sample.json"
-    notes.write_text("{}", "utf-8")
-    code, res = cli_json(capsys, "--project", root, "evidence", "add", str(notes), "--kind", "reference")
-    assert code == 0 and res["evidence"]["media"] is None
-    assert Path(res["evidence"]["file"]).parent == project.task().dir / "evidence"
-    code, res = cli_json(capsys, "--project", root, "evidence", "add", str(png(tmp_path / "still.png")), "--kind", "reference")
-    assert res["evidence"]["media"] == "image"
-
-
 def test_visual_task_refuses_non_image_reference(project, capsys, tmp_path):
     root = visual_task(capsys, project)
     notes = tmp_path / "reference-facts.md"

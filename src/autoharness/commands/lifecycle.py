@@ -270,11 +270,14 @@ def cmd_teardown(args, project, catalog):
                      "your own judgment (with the hook installed it is refused until the user has spoken)."})
         return 1
     learned = lessons.friction(task)
+    hindsight = lessons.extract_hindsight_lessons(task)
     # the user ending the task (`--accepted`, or `--force` on their word) is not held up for lessons
     if learned and not info.get("lessons_seen") and not (args.accepted or args.force):
         task._update_info(lessons_seen=True)
         ripe = lessons.ripe()
-        out({"status": "lessons", "task_id": task.id, "lessons": learned} | ({"ripe_insights": ripe} if ripe else {})
+        out({"status": "lessons", "task_id": task.id, "lessons": learned}
+            | ({"hindsight_lessons": hindsight} if hindsight else {})
+            | ({"ripe_insights": ripe} if ripe else {})
             | {"next": "Before you finish: this task taught something the next one would pay for again (`lessons`). "
                        "Write what failed and what fixed it, as steps and checks, into a skill: the one you created "
                        "or used for this task, or `autoharness skill new <name> --description \"<when to use>\"` "
@@ -319,6 +322,11 @@ def cmd_teardown(args, project, catalog):
     if has_assumptions:
         _truth.load_assumptions(project.root)
     result = task.teardown(policy)
+    try:
+        from autoharness import swarm
+        swarm.WorktreeManager(project.root).cleanup_stale_worktrees()
+    except OSError:
+        pass
     lessons.settle(task, result["kept"]["skills"], learned)
     kept = result["kept"]["mcp"] + result["kept"]["skills"]
     nxt = (f"Tell the user these stay installed in the project: {', '.join(kept)}. "

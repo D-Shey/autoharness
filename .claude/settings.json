@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "autoharness hook",
+            "command": "C:\\Users\\rda44\\AppData\\Roaming\\uv\\tools\\autoharness\\Scripts\\python.exe -m autoharness hook",
             "timeout": 10
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "autoharness hook",
+            "command": "C:\\Users\\rda44\\AppData\\Roaming\\uv\\tools\\autoharness\\Scripts\\python.exe -m autoharness hook",
             "timeout": 10
           }
         ]
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "autoharness hook",
+            "command": "C:\\Users\\rda44\\AppData\\Roaming\\uv\\tools\\autoharness\\Scripts\\python.exe -m autoharness hook",
             "timeout": 10
           }
         ]

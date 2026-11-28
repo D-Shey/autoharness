@@ -1,8 +1,8 @@
 # AutoHarness Engineering Backlog & Architectural Roadmap
 
-> **Источник:** Сформировано на базе архитектурных дайджестов агентного тулинга (`harness_news`) от 21.11.2026, 16.11.2026 и 04.11.2026.  
+> **Источник:** Сформировано на базе архитектурных дайджестов агентного тулинга (`harness_news`) от 28.11.2026, 27.11.2026, 21.11.2026, 16.11.2026 и 04.11.2026.  
 > **Ключевой инвариант AutoHarness:** Zero Runtime Dependencies (только чистая стандартная библиотека Python 3.11+).  
-> **Текущая версия релиза:** `v1.2.0` (все одобренные инициативы полностью внедрены, протестированы и зафиксированы).
+> **Текущая версия релиза:** `v1.2.0` (все инициативы v1.2.0 внедрены; ниже добавлен roadmap `v1.3.0`).
 
 ---
 
@@ -61,3 +61,26 @@
 * **Решение:** 
   - Связка `stencil scan` с Playwright MCP для извлечения реального DOM-дерева и скриншотов рендера.
   - Машинная верификация расположения элементов и контраста без слепого гадания.
+
+
+---
+
+## 🚀 Roadmap v1.3.0 (Дайджест 27.11.2026)
+
+> Сформировано по итогам недельного среза [harness_weekly_2026-11-27_143227.md](file:///D:/Projects/hackathon/harness_news/output/history/harness_weekly_2026-11-27_143227.md) и высокоприоритетных находок базы (`imp >= 4`).
+
+| Инициатива | Компонент | Приоритет | Статус | Первоисточник / Вдохновение |
+|---|---|---|---|---|
+| **11. Post-Verification Diff Minimization (DRA)** | `src/autoharness/evidence.py` | 🔥 P0 (Качество) | ✅ Внедрено | [arXiv:2611.34875v1 (Over-Edit / DRA)](https://arxiv.org/abs/2611.34875v1) |
+| **12. Детерминированная гигиена Git worktree и веток** | `src/autoharness/swarm.py` | 🔥 P0 (Надёжность) | ✅ Внедрено | [fireworks-branch-killer](https://github.com/yizhiyanhua-ai/fireworks-branch-killer) |
+| **13. Структурный анализ Shell/Bash и БД-рисков** | `src/autoharness/consequence.py` | 🔥 P0 (Безопасность) | ✅ Внедрено | [bashguard](https://github.com/sunir/bashguard), [HF 2611.30483](https://huggingface.co/papers/2611.30483) |
+| **14. Durable Execution & Event-Sourcing сессий** | `src/autoharness/drive.py`, `swarm.py` | P1 (Отказоустойчивость) | ⏸️ Отложено | [kiso](https://github.com/vincemakes/kiso) |
+| **15. Provider Rate-Limit Failover & Tiered Routing** | `src/autoharness/gateway.py`, `circuit.py` | P1 (Устойчивость) | ⏸️ Отложено | [Codo](https://github.com/DomaAI/Codo), [vieforge](https://github.com/vieforge/vieforge) |
+| **16. Оффлайн-сжатие без LLM + Model-Managed Pruning** | `src/autoharness/compression.py`, `context_pruning.py` | P1 (Экономия) | ✅ Внедрено | [context-garden](https://github.com/oliverweissl/context-garden), [HF 2611.34147](https://huggingface.co/papers/2611.34147) |
+| **17. Skills over MCP (ленивая загрузка) & Elicitation** | `src/autoharness/gateway.py` | P2 (Контекст) | ⏸️ Отложено | [Anthropic MCP Extensions](https://t.me/ai_machinelearning_big_data/11439) |
+| **18. Hindsight Replay по execution evidence (CARE-OPD)** | `src/autoharness/lessons.py`, `memory.py` | P2 (Память) | ✅ Внедрено | [HF 2611.34756](https://huggingface.co/papers/2611.34756), [mem20](https://github.com/bythewayz66-glitch/mem20) |
+| **19. Детерминированный Skill & Step Enforcement** | `src/autoharness/sentinel.py`, `cli.py` | P1 (Качество) | ✅ Внедрено | [maestro-ui (`skill_enforcement.py`)](https://github.com/AIRI-MAESTRO/maestro-ui/blob/main/care/skill_enforcement.py) |
+| **20. State-bound квитанции входов при верификации** | `src/autoharness/evidence.py`, `verification.py` | P1 (Надёжность) | ✅ Внедрено | [maestro-ui (`harness_contracts.py`)](https://github.com/AIRI-MAESTRO/maestro-ui/blob/main/care/harness_contracts.py) |
+| **21. Визуальная и структурная верификация артефактов (Code-driven Visual Critic)** | `src/autoharness/stencil.py`, `verification.py` | P1 (Верификация) | ✅ Внедрено | [Code-driven Visual Artifacts](https://simonwillison.net/2026/Nov/28/code-driven-ai-illustrations/) |
+| **22. Runtime Policy Enforcement & Failure Capture перед мутациями** | `src/autoharness/sentinel.py`, `consequence.py` | P1 (Надёжность) | ✅ Внедрено | [FailproofAI](https://github.com/FailproofAI/failproofai), [leashd](https://github.com/nodenova/leashd) |
+| **23. Замкнутый QA-конвейер передачи артефактов исполнитель → критик** | `src/autoharness/swarm.py`, `reviewers.py` | P2 (Качество) | ✅ Внедрено | [Koujou](https://github.com/koujou-ai/koujou), [itv-calidad](https://github.com/20Luisma/itv-calidad) |

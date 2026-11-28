@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import threading
@@ -745,4 +746,66 @@ def get_tdd_status(project_root: Path) -> dict[str, Any]:
         }
     except (OSError, json.JSONDecodeError):
         return {"status": "error", "error": "Corrupt TDD state file"}
+
+
+_EXPLICIT_SKILL_RE = re.compile(
+    r"(?:/skill\s+|использ\w*\s+скилл\w*\s+|use\s+(?:the\s+)?skill\s+)([a-zA-Zа-яёА-ЯЁ][\w-]*)",
+    re.IGNORECASE,
+)
+_PRODUCE_INTENT_RE = re.compile(
+    r"\b(make|create|generate|build|draw|render|produce|write|сдела|созда|сгенер|нарис|отрендер|постро)\w*",
+    re.IGNORECASE,
+)
+_ARTIFACT_CAPABILITIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("stencil", ("svg", "scene", "diagram", "wireframe", "ui", "сцен", "диаграмм")),
+    ("verification", ("test", "verify", "assert", "pytest", "провер", "тест")),
+)
+
+
+def detect_required_capabilities(prompt: str) -> list[str]:
+    """Deterministically detect required skills/capabilities from user prompt."""
+    found: list[str] = []
+    for m in _EXPLICIT_SKILL_RE.finditer(prompt):
+        name = m.group(1).lower()
+        if name not in found:
+            found.append(name)
+    if _PRODUCE_INTENT_RE.search(prompt):
+        low = prompt.lower()
+        for cap, keywords in _ARTIFACT_CAPABILITIES:
+            if any(kw in low for kw in keywords) and cap not in found:
+                found.append(cap)
+    return found
+
+
+def enforce_required_steps(prompt: str, planned_steps: list[str] | None = None) -> dict[str, Any]:
+    """Ensure required capabilities detected from prompt are present in planned_steps."""
+    required = detect_required_capabilities(prompt)
+    steps = list(planned_steps or [])
+    joined = " ".join(steps).lower()
+    missing = [cap for cap in required if cap.lower() not in joined]
+    enforced = steps + [f"verify:{cap}" for cap in missing]
+    return {
+        "required": required,
+        "missing": missing,
+        "enforced_steps": enforced,
+    }
+
+
+def capture_failure_context(
+    component: str,
+    command: str,
+    exit_code: int,
+    stderr: str,
+    changed_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """Capture structured failure context before rollback or retry (FailproofAI/leashd)."""
+    excerpt = (stderr or "").strip().splitlines()[-10:]
+    return {
+        "component": component,
+        "command": command,
+        "exit_code": int(exit_code),
+        "stderr_tail": "\n".join(excerpt),
+        "changed_files": list(changed_files or []),
+        "captured_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
 

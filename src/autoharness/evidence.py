@@ -349,6 +349,10 @@ def add(task: Task, path: Path, kind: str, note: str = "", extra: dict | None = 
         if complexity.get("is_hollow"):
             item["hollow"] = True
             item["hollow_details"] = complexity
+        if dest.suffix.lower() in (".svg", ".png"):
+            from autoharness import verification
+            item["visual_check"] = verification.verify_visual_artifact(dest)
+        item["inputs_digest"] = compute_inputs_digest([dest], extra={"kind": kind, "sha256": item["sha256"]})
     # a round is one whole result and its close-ups or parts; with images the author may not say which is which
     if kind in ("result", "component") and (closeup or (not item.get("proof") and _is_closeup(size, whole))):
         item["closeup"] = whole["n"]
@@ -430,6 +434,65 @@ def tree_state(root: Path, base_sha: str) -> str:
     return h.hexdigest()
 
 
+_DRA_DEBUG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("debug_breakpoint", re.compile(r"\b(?:breakpoint\s*\(|pdb\.set_trace\s*\(|ipdb\.set_trace\s*\(|debugger\s*;)")),
+    ("debug_print", re.compile(r"\b(?:console\.(?:log|debug)\s*\(|print\s*\()")),
+    ("leftover_marker", re.compile(r"(?:#|//)\s*(?:TODO|FIXME|HACK|XXX)\b")),
+)
+
+
+def analyze_diff_residue(patch: bytes | str) -> dict[str, Any]:
+    """Detect over-edit & debug residue in unified diff hunks (DRA, arXiv:2611.34875v1)."""
+    text = patch.decode("utf-8", errors="replace") if isinstance(patch, bytes) else patch
+    findings: list[dict[str, Any]] = []
+    file_changes: dict[str, tuple[list[str], list[str]]] = {}
+    current_file = "<unknown>"
+    line_no = 0
+
+    for raw_line in text.splitlines():
+        if raw_line.startswith("+++ "):
+            target = raw_line[4:].strip()
+            current_file = target[2:] if target.startswith("b/") else target
+            file_changes.setdefault(current_file, ([], []))
+            continue
+        if raw_line.startswith("@@ "):
+            m = re.search(r"\+(\d+)", raw_line)
+            line_no = int(m.group(1)) - 1 if m else 0
+            continue
+        if raw_line.startswith("+") and not raw_line.startswith("+++"):
+            line_no += 1
+            added = raw_line[1:]
+            file_changes.setdefault(current_file, ([], []))[0].append(added)
+            is_test = Path(current_file).name.startswith("test_") or Path(current_file).name.endswith("_test.py")
+            for kind, pat in _DRA_DEBUG_PATTERNS:
+                if kind == "debug_print" and is_test:
+                    continue
+                if pat.search(added):
+                    findings.append({
+                        "file": current_file,
+                        "line": line_no,
+                        "kind": kind,
+                        "snippet": added.strip()[:120],
+                    })
+        elif raw_line.startswith("-") and not raw_line.startswith("---"):
+            file_changes.setdefault(current_file, ([], []))[1].append(raw_line[1:])
+        elif raw_line.startswith(" "):
+            line_no += 1
+
+    whitespace_only_files = [
+        fname for fname, (adds, dels) in file_changes.items()
+        if (adds or dels) and [a.strip() for a in adds if a.strip()] == [d.strip() for d in dels if d.strip()]
+    ]
+    for fname in whitespace_only_files:
+        findings.append({"file": fname, "line": 0, "kind": "whitespace_only_diff", "snippet": "Only whitespace/formatting changed."})
+
+    return {
+        "residue_count": len(findings),
+        "findings": findings,
+        "whitespace_only_files": whitespace_only_files,
+    }
+
+
 def add_diff(task: Task, root: Path, base: str = "HEAD", note: str = "") -> dict:
     """Record the working tree's changes as this round's result, new files included."""
     patch, untracked, nested = git_diff(root, base)
@@ -455,6 +518,8 @@ def add_diff(task: Task, root: Path, base: str = "HEAD", note: str = "") -> dict
             if f_abs.is_file():
                 shims.extend(codemap.detect_anti_shims(f_abs))
 
+    residue = analyze_diff_residue(patch)
+
     extra_data = {
         "untracked": untracked,
         "base": base,
@@ -464,6 +529,9 @@ def add_diff(task: Task, root: Path, base: str = "HEAD", note: str = "") -> dict
     if shims:
         extra_data["anti_shims"] = shims
         extra_data["anti_shims_count"] = len(shims)
+    if residue["residue_count"] > 0:
+        extra_data["diff_residue"] = residue["findings"]
+        extra_data["diff_residue_count"] = residue["residue_count"]
     if nested:
         extra_data["skipped_nested"] = nested
 
@@ -1439,8 +1507,14 @@ minor. Do not suggest changing the constraints.
 {devils_advocate}{coverage}{action_attribution}{previous}{comparison}{ACCEPT_ASK}
 End with exactly one line naming the worst severity among the FIXABLE differences:
 VERDICT: blocker | major | minor | none"""
+    qa_handoff = reviewers.build_qa_handoff_packet(
+        component=result.get("for") or "result",
+        artifacts=[e["file"] for e in results],
+        verification_passed=not any(r for r in info.get("runs", []) if not r.get("passed")) if info.get("runs") else True,
+        inputs_digest=result.get("inputs_digest"),
+    )
     return {"prompt": prompt, "result": result["file"], "results": [e["file"] for e in results],
-            "references": [e["file"] for e in refs]} | ({"compare": pair} if pair else {})
+            "references": [e["file"] for e in refs], "qa_handoff": qa_handoff} | ({"compare": pair} if pair else {})
 
 
 def problems(catalog, task: Task) -> list[str]:
@@ -1485,3 +1559,33 @@ def problems(catalog, task: Task) -> list[str]:
             out.append(f"the last critic review lists fixable differences up to "
                        f"{critics[-1].get('worst', 'major')}: fix them, add the new result, and ask the critic again")
     return out
+
+
+def compute_inputs_digest(paths: list[Path | str], extra: dict | None = None) -> str:
+    """Compute a deterministic SHA-256 digest over input files and optional metadata."""
+    h = hashlib.sha256()
+    for p in sorted(str(Path(x)) for x in paths):
+        path = Path(p)
+        h.update(p.encode("utf-8"))
+        if path.is_file():
+            h.update(path.read_bytes())
+        else:
+            h.update(b"<missing>")
+    if extra is not None:
+        h.update(json.dumps(extra, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return h.hexdigest()
+
+
+def verify_state_bound_receipt(
+    receipt: dict,
+    paths: list[Path | str],
+    extra: dict | None = None,
+) -> dict:
+    """Fail-closed check that a verification receipt matches current input digests."""
+    expected = receipt.get("inputs_digest")
+    if not expected:
+        return {"valid": False, "reason": "missing_inputs_digest"}
+    actual = compute_inputs_digest(paths, extra=extra)
+    if actual != expected:
+        return {"valid": False, "reason": "inputs_changed", "expected": expected, "actual": actual}
+    return {"valid": True, "reason": "ok", "inputs_digest": actual}

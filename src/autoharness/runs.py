@@ -703,12 +703,22 @@ def _record(task: Task, items: list, n: int, command: str, name: str, purpose: s
     # taken after the run: a check that writes tracked files (formatters, snapshots) is judged on what it left
     skimmed = skim_output(output, exit_code=code, budget_chars=2500, max_lines=40)
     hollow, hollow_reason = detect_hollow_check(command, root=root)
+    failure_ctx = None
+    if code != 0:
+        from autoharness import sentinel
+        failure_ctx = sentinel.capture_failure_context(
+            purpose or name,
+            command,
+            code if code is not None else -1,
+            output,
+        )
     item = {"n": n, "name": name, "command": command, "for": purpose, "exit": code, "passed": code == 0,
             "seconds": seconds, "log": str(log), "fingerprint": fingerprint(root),
             "skim": skimmed,
             "time": time.strftime("%Y-%m-%dT%H:%M:%S")} | ({"timed_out": True} if timed_out else {}) \
            | ({"trivial": True} if is_trivial(command) else {}) \
-           | ({"hollow_check": True, "hollow_reason": hollow_reason} if hollow else {})
+           | ({"hollow_check": True, "hollow_reason": hollow_reason} if hollow else {}) \
+           | ({"failure_capture": failure_ctx} if failure_ctx else {})
     task._update_info(runs=items + [item])
     task.log(f"run #{n} `{command}`" + (f" for {purpose}" if purpose else "")
              + f": {'passed' if item['passed'] else 'failed'} (exit {code})"
@@ -840,7 +850,9 @@ def summary(task: Task) -> dict:
                              f"run #{runs[-1]['n']} {_why_not(runs[-1])}" if runs else "",
                       "critic": coverage.get(item["id"], "")})
     unchecked = [i["id"] for i in items if not i["run"].endswith("passed") and i["critic"] != "met"]
-    return {"ran": ran, "critic": critics, "reported_only": reported, "brief_items": items,
+    from autoharness import context_pruning
+    return {"ran": ran, "pruned_runs": context_pruning.prune_stale_runs(ran),
+            "critic": critics, "reported_only": reported, "brief_items": items,
             "unchecked_items": unchecked,
             "unrequested": next((r["unrequested"] for r in reversed(info.get("reviews", []))
                                  if r.get("unrequested")), "")}

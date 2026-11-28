@@ -48,6 +48,113 @@ READ_ONLY_COMMANDS = {
     "findstr", "head", "tail", "pytest", "python -m unittest", "cargo test", "npm test"
 }
 
+HIGH_RISK_COMMAND_PATTERNS = [
+    r"\bchmod\s+-r\s+777\b",
+    r"\bchown\s+-r\b",
+    r"\bgit\s+push\s+.*(--force|-f)\b",
+    r"\bgit\s+branch\s+-d\b",
+    r"\balter\s+table\b.*\bdrop\s+column\b",
+    r"\bpragma\s+writable_schema\s*=",
+]
+
+PIPE_TO_SHELL_PATTERN = re.compile(
+    r"\b(?:curl|wget|fetch|irm|iwr)\b[^|\n]*\|\s*(?:sh|bash|zsh|dash|pwsh|powershell|python(?:\d+(?:\.\d+)?)?|iex)\b",
+    re.IGNORECASE,
+)
+
+
+def _split_shell_segments(command: str) -> list[str]:
+    """Split a shell command into top-level segments on &&, ||, ;, |, or newlines, respecting quotes."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in (";", "\n", "|") or command[i:i + 2] in ("&&", "||"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf.clear()
+            i += 2 if command[i:i + 2] in ("&&", "||") else 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _has_unguarded_sql_mutation(segment_lower: str) -> str | None:
+    """Detect DELETE/UPDATE without a WHERE clause (HF 2611.30483 DB hazard taxonomy)."""
+    if re.search(r"\bdelete\s+from\s+\w+", segment_lower) and not re.search(r"\bwhere\b", segment_lower):
+        return "Unbounded SQL DELETE without WHERE clause (irreversible row loss)."
+    if re.search(r"\bupdate\s+\w+\s+set\b", segment_lower) and not re.search(r"\bwhere\b", segment_lower):
+        return "Unbounded SQL UPDATE without WHERE clause (table-wide mutation)."
+    return None
+
+
+def analyze_command_structure(command: str) -> dict[str, Any]:
+    """Structurally inspect chained/piped shell and SQL commands for hidden hazards."""
+    segments = _split_shell_segments(command)
+    findings: list[dict[str, Any]] = []
+    worst_tier = ReversibilityTier.REVERSIBLE
+    max_risk = 40
+
+    if PIPE_TO_SHELL_PATTERN.search(command):
+        findings.append({"segment": command.strip(), "tier": ReversibilityTier.IRREVERSIBLE.value, "reason": "Pipe-to-shell remote execution pattern detected."})
+        return {"segments": segments, "findings": findings, "tier": ReversibilityTier.IRREVERSIBLE, "risk_score": 95}
+
+    all_read_only = bool(segments)
+    for seg in segments:
+        seg_lower = seg.lower()
+        sql_hazard = _has_unguarded_sql_mutation(seg_lower)
+        if sql_hazard:
+            findings.append({"segment": seg, "tier": ReversibilityTier.IRREVERSIBLE.value, "reason": sql_hazard})
+            worst_tier = ReversibilityTier.IRREVERSIBLE
+            max_risk = max(max_risk, 92)
+            all_read_only = False
+            continue
+        if any(re.search(pat, seg_lower) for pat in IRREVERSIBLE_COMMAND_PATTERNS):
+            findings.append({"segment": seg, "tier": ReversibilityTier.IRREVERSIBLE.value, "reason": "Destructive command/flag in segment."})
+            worst_tier = ReversibilityTier.IRREVERSIBLE
+            max_risk = max(max_risk, 95)
+            all_read_only = False
+            continue
+        if any(re.search(pat, seg_lower) for pat in HIGH_RISK_COMMAND_PATTERNS):
+            findings.append({"segment": seg, "tier": ReversibilityTier.HIGH_RISK.value, "reason": "High-risk permission, git force, or schema alteration."})
+            if worst_tier != ReversibilityTier.IRREVERSIBLE:
+                worst_tier = ReversibilityTier.HIGH_RISK
+            max_risk = max(max_risk, 80)
+            all_read_only = False
+            continue
+        is_ro = any(seg_lower == ro or seg_lower.startswith(ro + " ") for ro in READ_ONLY_COMMANDS)
+        if not is_ro:
+            all_read_only = False
+
+    if all_read_only:
+        worst_tier = ReversibilityTier.READ_ONLY
+        max_risk = 10
+
+    return {"segments": segments, "findings": findings, "tier": worst_tier, "risk_score": max_risk}
+
 
 def is_sensitive_path(path_str: str) -> bool:
     """Check if the path matches sensitive file or credential patterns."""
@@ -109,21 +216,32 @@ def simulate_action(
         rollback_plan = "No state changes to revert."
 
     elif action_type == "command":
-        cmd_lower = target_clean.lower()
-        # Check read only commands
-        if any(cmd_lower.startswith(ro) for ro in READ_ONLY_COMMANDS):
+        cmd_struct = analyze_command_structure(target_clean)
+        struct_tier = cmd_struct["tier"]
+        struct_risk = cmd_struct["risk_score"]
+        struct_findings = cmd_struct["findings"]
+
+        if struct_tier == ReversibilityTier.READ_ONLY:
             tier = ReversibilityTier.READ_ONLY
             risk_score = 10
-            reasons.append("Command belongs to safe read-only / test operations set.")
+            reasons.append("All command segments belong to safe read-only / test operations set.")
             rollback_plan = "No state changes to revert."
-        elif any(re.search(pat, cmd_lower) for pat in IRREVERSIBLE_COMMAND_PATTERNS):
+        elif struct_tier == ReversibilityTier.IRREVERSIBLE:
             tier = ReversibilityTier.IRREVERSIBLE
-            risk_score = 95
-            reasons.append("Command uses destructive flags (rm/del/drop/truncate/git clean/hard reset).")
+            risk_score = max(92, struct_risk)
+            reasons.extend(f["reason"] for f in struct_findings)
             rollback_plan = "Cannot be undone automatically; verify backup exists before proceeding."
+        elif struct_tier == ReversibilityTier.HIGH_RISK or touches_sensitive:
+            tier = ReversibilityTier.HIGH_RISK
+            risk_score = max(65 if touches_sensitive else 0, struct_risk)
+            if struct_findings:
+                reasons.extend(f["reason"] for f in struct_findings)
+            if touches_sensitive:
+                reasons.append("Command references sensitive path or credential pattern.")
+            rollback_plan = "Verify git status, permissions, or schema migration rollback before executing."
         else:
-            tier = ReversibilityTier.HIGH_RISK if touches_sensitive else ReversibilityTier.REVERSIBLE
-            risk_score = 65 if touches_sensitive else 40
+            tier = ReversibilityTier.REVERSIBLE
+            risk_score = 40
             reasons.append("Generic CLI command execution.")
             rollback_plan = "Check repository git status or command logs to reverse modifications."
 

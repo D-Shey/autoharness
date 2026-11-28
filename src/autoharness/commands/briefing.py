@@ -314,6 +314,8 @@ def cmd_brief(args, project, catalog):
         except ValueError as e:
             raise HarnessError(f"invalid --bounds: {e}") from e
     assumption_list = [a.strip() for a in re.split(r"[;\n]+", assumptions_raw) if a.strip()] if assumptions_raw else []
+    from autoharness import sentinel
+    enforced = sentinel.enforce_required_steps(task.about(), [verify])
     brief_payload = ({"goal": args.goal, "domains": domains, "method": method, "inputs": args.inputs,
                        "constraints": args.constraints, "expects": expects,
                        "verify": verify, "candidates": args.candidates, "gaps": args.gaps}
@@ -324,6 +326,7 @@ def cmd_brief(args, project, catalog):
                       | ({"techniques": args.techniques.strip()} if getattr(args, "techniques", None) and args.techniques.strip() else {})
                       | ({"bounds": bounds_spec} if bounds_spec else {})
                       | ({"assumptions": assumption_list} if assumption_list else {})
+                      | ({"enforced_steps": enforced["enforced_steps"]} if enforced["required"] else {})
                       | ({runs.PRESERVE: args.preserve} if args.preserve else {}))
     task.record_brief(brief_payload)
     if assumption_list:

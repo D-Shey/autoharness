@@ -159,3 +159,37 @@ def test_evidence_diff_detects_anti_shims(project, tmp_path):
 
 
 
+
+
+
+def test_analyze_diff_residue_detects_over_edits_and_debug_artifacts():
+    patch = """diff --git a/src/app.py b/src/app.py
+--- a/src/app.py
++++ b/src/app.py
+@@ -10,2 +10,5 @@ def run():
+-    return 1
++    breakpoint()
++    print("debug")
++    # TODO: remove later
++    return 1
+diff --git a/src/formatting.py b/src/formatting.py
+--- a/src/formatting.py
++++ b/src/formatting.py
+@@ -1,2 +1,2 @@
+-x = 1
++  x = 1
+diff --git a/tests/test_app.py b/tests/test_app.py
+--- a/tests/test_app.py
++++ b/tests/test_app.py
+@@ -1,1 +1,2 @@
++    print("ok in test")
+"""
+    res = evidence.analyze_diff_residue(patch)
+    kinds = {f["kind"] for f in res["findings"]}
+    assert "debug_breakpoint" in kinds
+    assert "debug_print" in kinds
+    assert "leftover_marker" in kinds
+    assert "whitespace_only_diff" in kinds
+    assert "src/formatting.py" in res["whitespace_only_files"]
+    # print() inside tests/test_app.py should not be flagged as debug_print
+    assert not any(f["file"] == "tests/test_app.py" and f["kind"] == "debug_print" for f in res["findings"])

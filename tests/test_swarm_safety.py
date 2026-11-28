@@ -134,3 +134,42 @@ def test_persistence_calls_wait_for_active_plan_write(tmp_path: Path):
     assert elapsed >= lock_hold_duration * 0.7, f"Save returned in {elapsed}s, expected to wait >= {lock_hold_duration * 0.7}s"
     loaded = swarm.load_swarm_plan(plan.id, tmp_path)
     assert loaded.description == "Saved after lock released"
+
+
+
+def test_cleanup_stale_worktrees_and_merged_agent_branches(tmp_path: Path):
+    import subprocess
+
+    repo = tmp_path / "git_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True, capture_output=True)
+    (repo / "README.md").write_text("init\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    # Create a merged autoharness/ branch and a non-agent feature branch
+    subprocess.run(["git", "branch", "autoharness/stale-worker"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "branch", "feature/keep-me"], cwd=repo, check=True, capture_output=True)
+
+    mgr = swarm.SwarmWorktreeManager(repo)
+    wt = mgr.create_worktree("t_stale", plan_id="plan1")
+    assert wt.is_dir()
+
+    # Dry-run should report without deleting
+    dry = mgr.cleanup_stale_worktrees(max_age_seconds=0, dry_run=True)
+    assert wt.name in dry["pruned_worktrees"]
+    assert "autoharness/stale-worker" in dry["deleted_branches"]
+    assert "feature/keep-me" not in dry["deleted_branches"]
+    assert wt.is_dir()
+
+    # Real run should prune worktree and delete merged autoharness/ branch only
+    res = mgr.cleanup_stale_worktrees(max_age_seconds=0, dry_run=False)
+    assert wt.name in res["pruned_worktrees"]
+    assert "autoharness/stale-worker" in res["deleted_branches"]
+    assert not wt.exists()
+
+    branches = subprocess.run(["git", "branch"], cwd=repo, capture_output=True, text=True, check=True).stdout
+    assert "autoharness/stale-worker" not in branches
+    assert "feature/keep-me" in branches

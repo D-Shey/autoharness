@@ -667,3 +667,25 @@ def check_prompt_cache_invariants(
         "total_violations": len(violations),
     }
 
+
+def prune_stale_runs(runs: list[dict[str, Any]], keep_last_n: int = 3) -> list[dict[str, Any]]:
+    """Keep full details for the latest N runs and fold older runs into compact summaries."""
+    if keep_last_n < 0:
+        raise ValueError("keep_last_n must be >= 0")
+    if len(runs) <= keep_last_n:
+        return [dict(r) for r in runs]
+    cutoff = len(runs) - keep_last_n
+    pruned: list[dict[str, Any]] = []
+    for idx, r in enumerate(runs):
+        if idx >= cutoff:
+            pruned.append(dict(r))
+        else:
+            pruned.append({
+                "n": r.get("n"),
+                "for": r.get("for"),
+                "passed": bool(r.get("passed", False)),
+                "exit": r.get("exit"),
+                "folded": True,
+            })
+    return pruned
+

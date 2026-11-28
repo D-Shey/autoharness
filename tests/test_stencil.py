@@ -1,4 +1,6 @@
+import builtins
 import json
+import sys
 import pytest
 from pathlib import Path
 from autoharness import stencil, evidence
@@ -90,6 +92,44 @@ def standalone_helper(flag: bool) -> None:
     check_fail = stencil.check_stencil(out_py, inc_py)
     assert check_fail["status"] == "fail"
     assert check_fail["conforms"] is False
+
+
+def test_image_extract_does_not_respawn_the_running_interpreter(tmp_path, monkeypatch):
+    """The venv running pytest has no Pillow. Falling back to `python` on PATH must not
+    start that same interpreter: it would call this function again and fill the machine."""
+    img = tmp_path / "blank.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    monkeypatch.setenv("AUTOHARNESS_PYTHON", sys.executable)
+    spawned: list[tuple[str, str | None]] = []
+
+    def record_spawn(cmd, **kwargs):
+        flag = (kwargs.get("env") or {}).get("AUTOHARNESS_STENCIL_CHILD")
+        spawned.append((str(cmd[0]), flag))
+
+        class Result:
+            returncode = 1
+            stdout = ""
+            stderr = ""
+
+        return Result()
+
+    monkeypatch.setattr(stencil.subprocess, "run", record_spawn)
+    real_import = builtins.__import__
+
+    def no_image_libs(name, globals=None, locals=None, fromlist=(), level=0):
+        if name in ("PIL", "cv2") or name.startswith("PIL."):
+            raise ImportError(name)
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", no_image_libs)
+    wire = stencil.extract_image_wireframe(img)
+    contours = stencil.extract_image_contours(img)
+    assert wire.get("error")
+    assert contours.get("error") or contours.get("total_extracted") == 0
+    self_exe = Path(sys.executable).resolve()
+    for exe, flag in spawned:
+        assert Path(exe).resolve() != self_exe
+        assert flag == "1"
 
 
 def test_extract_image_wireframe(tmp_path):

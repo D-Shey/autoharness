@@ -631,6 +631,76 @@ class SwarmWorktreeManager:
                 except Exception:
                     time.sleep(0.05)
 
+    def cleanup_stale_worktrees(
+        self,
+        max_age_seconds: float = 3600.0,
+        dry_run: bool = False,
+        branch_prefixes: tuple[str, ...] = ("autoharness/", "swarm/"),
+    ) -> dict[str, Any]:
+        """Deterministically prune orphaned worktrees and merged agent branches (fireworks-branch-killer)."""
+        pruned_worktrees: list[str] = []
+        deleted_branches: list[str] = []
+        now = time.time()
+
+        if self.worktrees_dir.is_dir():
+            for entry in sorted(self.worktrees_dir.iterdir()):
+                if not entry.is_dir():
+                    continue
+                try:
+                    age = now - entry.stat().st_mtime
+                except OSError:
+                    continue
+                if max_age_seconds <= 0 or age >= max_age_seconds:
+                    pruned_worktrees.append(entry.name)
+                    if not dry_run:
+                        self.cleanup_worktree(entry)
+
+        if self.is_git_repo():
+            if not dry_run:
+                try:
+                    subprocess.run(
+                        ["git", "worktree", "prune"],
+                        cwd=str(self.project_root),
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                except Exception:
+                    pass
+
+            for prefix in branch_prefixes:
+                try:
+                    res = subprocess.run(
+                        ["git", "branch", "--merged", "HEAD", "--list", f"{prefix}*"],
+                        cwd=str(self.project_root),
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    if res.returncode != 0:
+                        continue
+                    for line in res.stdout.splitlines():
+                        branch = line.lstrip("*+ ").strip()
+                        if not branch or not branch.startswith(prefix):
+                            continue
+                        deleted_branches.append(branch)
+                        if not dry_run:
+                            subprocess.run(
+                                ["git", "branch", "-d", branch],
+                                cwd=str(self.project_root),
+                                capture_output=True,
+                                text=True,
+                                timeout=15,
+                            )
+                except Exception:
+                    pass
+
+        return {
+            "pruned_worktrees": pruned_worktrees,
+            "deleted_branches": deleted_branches,
+            "dry_run": dry_run,
+        }
+
 
 def save_swarm_plan(plan: SwarmPlan, project_root: Path) -> Path:
     """Save Swarm plan atomically using a temporary file and os.replace under persistence lock."""

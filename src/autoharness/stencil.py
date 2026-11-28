@@ -214,13 +214,28 @@ def _do_cv2_contour_extract(
     }
 
 
+def _same_interpreter(py_bin: str) -> bool:
+    """True when `py_bin` is the interpreter already running this process."""
+    try:
+        return Path(py_bin).resolve() == Path(sys.executable).resolve()
+    except OSError:
+        return os.path.normcase(py_bin) == os.path.normcase(sys.executable)
+
+
 def _run_system_python_image_extract(
     img_path: Path,
     mode: str = "contour",
     threshold: float = 0.5,
     max_points: int = 250,
 ) -> dict[str, Any] | None:
-    """Run extraction via system python subprocess when current interpreter lacks cv2/PIL."""
+    """Run extraction via another Python when this interpreter lacks cv2/PIL.
+
+    The child must not be this same interpreter, and it must not spawn again: the venv
+    that is running pytest usually has no Pillow, `python` on PATH is that venv, and
+    calling it re-enters this function until the machine is full of processes.
+    """
+    if os.environ.get("AUTOHARNESS_STENCIL_CHILD"):
+        return None
     src_dir = str(Path(__file__).resolve().parent.parent)
     candidates = [
         os.environ.get("AUTOHARNESS_PYTHON", ""),
@@ -229,8 +244,10 @@ def _run_system_python_image_extract(
         shutil.which("py") or "",
     ]
     seen = set()
+    child_env = os.environ.copy()
+    child_env["AUTOHARNESS_STENCIL_CHILD"] = "1"
     for py_bin in candidates:
-        if not py_bin or py_bin in seen:
+        if not py_bin or py_bin in seen or _same_interpreter(py_bin):
             continue
         seen.add(py_bin)
         try:
@@ -259,7 +276,9 @@ try:
 except Exception:
     sys.exit(1)
 """
-            proc = subprocess.run([py_bin, "-c", code], capture_output=True, text=True, timeout=15)
+            proc = subprocess.run(
+                [py_bin, "-c", code], capture_output=True, text=True, timeout=15, env=child_env,
+            )
             if proc.returncode == 0 and proc.stdout.strip():
                 return json.loads(proc.stdout.strip())
         except (OSError, subprocess.SubprocessError, ValueError):

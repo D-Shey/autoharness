@@ -81,8 +81,11 @@ def friction(task: Task) -> list[str]:
         failed = [r for r in items if not r["passed"]]
         what = f"the check for {check}" if items[-1].get("for") else f"`{check}`"
         if failed and items[-1]["passed"]:
+            fc = failed[-1].get("failure_capture") or {}
+            tail = (fc.get("stderr_tail") or "").splitlines()[-1:]
+            hint = f" (last error: {tail[0][:100]})" if tail else ""
             out.append(f"{what} failed {len(failed)} time(s) before `{items[-1]['command']}` passed (run "
-                       f"#{items[-1]['n']}): what fixed it?")
+                       f"#{items[-1]['n']}){hint}: what fixed it?")
         elif failed:
             out.append(f"{what} still fails (run #{items[-1]['n']})")
     critics = [r for r in info.get("reviews", []) if r["by"] == "critic"]
@@ -245,3 +248,41 @@ def ripe() -> list[dict]:
     """Insights confirmed by enough tasks that they belong in a skill."""
     return [{"id": i["id"], "text": i["text"], "confirmed": i["confirmed"]}
             for i in insights() if i["confirmed"] >= RIPE and not i.get("skill")]
+
+
+def extract_hindsight_lessons(task: Task) -> list[dict]:
+    """Extract structured hindsight lessons from failed->passed run transitions (CARE-OPD)."""
+    info = task.info()
+    runs = info.get("runs", [])
+    by_target: dict[str, list[dict]] = {}
+    for r in runs:
+        target = str(r.get("for") or "default")
+        by_target.setdefault(target, []).append(r)
+
+    extracted: list[dict] = []
+    for target, group in by_target.items():
+        failed = [r for r in group if not r.get("passed", False)]
+        passed = [r for r in group if r.get("passed", False)]
+        if not failed:
+            continue
+        last_fail = failed[-1]
+        if passed and passed[-1].get("n", 0) > last_fail.get("n", 0):
+            extracted.append({
+                "kind": "failure_recovery",
+                "component": target,
+                "failed_runs": [r.get("n") for r in failed],
+                "recovered_run": passed[-1].get("n"),
+                "lesson": (
+                    f"Component {target} failed {len(failed)} time(s) "
+                    f"(last exit={last_fail.get('exit')}) before passing at run #{passed[-1].get('n')}."
+                ),
+            })
+        elif not passed:
+            extracted.append({
+                "kind": "unresolved_failure",
+                "component": target,
+                "failed_runs": [r.get("n") for r in failed],
+                "recovered_run": None,
+                "lesson": f"Component {target} failed {len(failed)} time(s) without recovery.",
+            })
+    return extracted
