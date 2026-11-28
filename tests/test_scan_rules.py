@@ -361,8 +361,17 @@ def test_scan_takes_shlex_quote_as_making_text_an_argument(tmp_path):
     assert scan(tmp_path, "run.py", code) == []
 
 
-@pytest.mark.parametrize("code", ["x = " + "-" * 200000 + "1\n", "x = 1" + "+1" * 300000 + "\n"], ids=["unary", "sum"])
+@pytest.mark.parametrize("code", ["x = " + "-" * 12_000 + "1\n", "x = 1" + "+1" * 12_000 + "\n"], ids=["unary", "sum"])
 def test_scan_skips_python_too_deeply_nested_to_parse(tmp_path, code):
+    assert not is_blocking(scan_skill_of(tmp_path, "deep.py", code))
+
+
+def test_scan_does_not_parse_an_operator_chain_that_would_fill_memory(tmp_path, monkeypatch):
+    def boom(_text):
+        raise AssertionError("parser was called")
+
+    monkeypatch.setattr("autoharness.trust.ast.parse", boom)
+    code = "x = 1" + "+1" * 12_000 + "\n"
     assert not is_blocking(scan_skill_of(tmp_path, "deep.py", code))
 
 

@@ -1267,27 +1267,51 @@ def cmd_waive(args, project, catalog):
     return 0
 
 
+def _our_hook_command(command: str) -> bool:
+    return command == HOOK_COMMAND or command.endswith("-m autoharness hook")
+
+
+def hook_command() -> str:
+    """How an agent should start the hook.
+
+    On Windows the `autoharness` command is a uv launcher exe. Anything that starts it through
+    cmd.exe (agy, Claude Code, Kimi, ZCode) can see that launcher exit 1 with an empty stderr
+    before Python runs, and then refuse every tool. Calling the interpreter with `-m` skips it.
+    """
+    if os.name != "nt":
+        return HOOK_COMMAND
+    exe = str(Path(sys.executable).resolve())
+    if any(ch in exe for ch in ' \t"&<>()@^|'):
+        exe = '"' + exe.replace('"', '""') + '"'
+    return f"{exe} -m autoharness hook"
+
+
+def _hook_handler(matcher: str | None = None) -> dict:
+    entry = {"hooks": [{"type": "command", "command": hook_command(), "timeout": 10}]}
+    if matcher:
+        entry = {"matcher": matcher, **entry}
+    return entry
+
+
 def install_hook(settings: Path, remove: bool = False) -> str:
     """Add or remove the autoharness hooks in a Claude Code settings file, keeping everything else."""
     data = json.loads(settings.read_text("utf-8")) if settings.exists() else {}
     hooks = data.setdefault("hooks", {})
-    ours = lambda h: h.get("command") == HOOK_COMMAND  # noqa: E731
+    ours = lambda h: _our_hook_command(h.get("command") or "")  # noqa: E731
     wanted = {"UserPromptSubmit": None, "PreToolUse": PRE_TOOL_MATCHER, "Stop": None}
     changed = False
     for event, matcher in wanted.items():
         entries = hooks.setdefault(event, [])
         mine = [e for e in entries if any(ours(h) for h in e.get("hooks", []))]
-        if remove or (mine and mine[0].get("matcher") != matcher):
+        stale = any(h.get("command") != hook_command() for e in mine for h in e.get("hooks", []) if ours(h))
+        if remove or (mine and mine[0].get("matcher") != matcher) or stale:
             for e in mine:
                 e["hooks"] = [h for h in e["hooks"] if not ours(h)]
             hooks[event] = entries = [e for e in entries if e.get("hooks")]
             changed = changed or bool(mine)
             mine = []
         if not remove and not mine:
-            entry = {"hooks": [{"type": "command", "command": HOOK_COMMAND, "timeout": 10}]}
-            if matcher:
-                entry = {"matcher": matcher, **entry}
-            entries.append(entry)
+            entries.append(_hook_handler(matcher))
             changed = True
         if not hooks[event]:
             del hooks[event]
@@ -1297,10 +1321,15 @@ def install_hook(settings: Path, remove: bool = False) -> str:
     return "removed" if remove else "installed"
 
 
+def agy_hook_command() -> str:
+    """Same Windows-safe hook command every agent installer writes."""
+    return hook_command()
+
+
 def install_agy_hook(hooks_file: Path, remove: bool = False) -> str:
     """Add or remove the `autoharness` entry of an Antigravity CLI hooks.json, keeping everything else."""
     data = json.loads(hooks_file.read_text("utf-8-sig")) if hooks_file.exists() else {}
-    handler = {"type": "command", "command": HOOK_COMMAND, "timeout": 10}
+    handler = {"type": "command", "command": hook_command(), "timeout": 10}
     wanted = {
         "PreInvocation": [handler],
         "PreToolUse": [{"matcher": AGY_PRE_TOOL_MATCHER, "hooks": [handler]}],
@@ -1318,22 +1347,29 @@ def install_agy_hook(hooks_file: Path, remove: bool = False) -> str:
     return "removed" if remove else "installed"
 
 
-KIMI_HOOK_BLOCK = (
-    "# >>> autoharness:hooks\n"
-    "[[hooks]]\n"
-    'event = "UserPromptSubmit"\n'
-    f'command = "{HOOK_COMMAND}"\n'
-    "\n"
-    "[[hooks]]\n"
-    'event = "PreToolUse"\n'
-    f'matcher = "{KIMI_PRE_TOOL_MATCHER}"\n'
-    f'command = "{HOOK_COMMAND}"\n'
-    "\n"
-    "[[hooks]]\n"
-    'event = "Stop"\n'
-    f'command = "{HOOK_COMMAND}"\n'
-    "# <<< autoharness:hooks\n"
-)
+def _toml_basic(value: str) -> str:
+    """A TOML basic string. Windows paths must escape `\\` or `\\U` becomes a unicode escape."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _kimi_hook_block() -> str:
+    command = _toml_basic(hook_command())
+    return (
+        "# >>> autoharness:hooks\n"
+        "[[hooks]]\n"
+        'event = "UserPromptSubmit"\n'
+        f"command = {command}\n"
+        "\n"
+        "[[hooks]]\n"
+        'event = "PreToolUse"\n'
+        f'matcher = "{KIMI_PRE_TOOL_MATCHER}"\n'
+        f"command = {command}\n"
+        "\n"
+        "[[hooks]]\n"
+        'event = "Stop"\n'
+        f"command = {command}\n"
+        "# <<< autoharness:hooks\n"
+    )
 KIMI_HOOK_BLOCK_RE = re.compile(r"^# >>> autoharness:hooks\n.*?^# <<< autoharness:hooks\n?", re.M | re.S)
 
 
@@ -1349,8 +1385,8 @@ def install_kimi_hook(config_file: Path, remove: bool = False) -> str:
     has_block = bool(KIMI_HOOK_BLOCK_RE.search(text))
     if remove:
         if not has_block:
-            if text and HOOK_COMMAND in text:
-                text = re.sub(rf"\[\[hooks\]\][^\[]*?command\s*=\s*\"{re.escape(HOOK_COMMAND)}\"[^\[]*?\n?", "", text, flags=re.S)
+            if text and (HOOK_COMMAND in text or "-m autoharness hook" in text):
+                text = re.sub(r"\[\[hooks\]\][^\[]*?command\s*=\s*\"[^\"]*autoharness hook\"[^\[]*?\n?", "", text, flags=re.S)
                 agents._write_text(config_file, text)
                 return "removed"
             return "not_installed"
@@ -1358,15 +1394,16 @@ def install_kimi_hook(config_file: Path, remove: bool = False) -> str:
         agents._write_text(config_file, new_text)
         return "removed"
 
+    block = _kimi_hook_block()
     if has_block:
         m = KIMI_HOOK_BLOCK_RE.search(text)
-        if m and m.group(0).strip() == KIMI_HOOK_BLOCK.strip():
+        if m and m.group(0).strip() == block.strip():
             return "already_installed"
-        new_text = KIMI_HOOK_BLOCK_RE.sub(KIMI_HOOK_BLOCK, text)
+        new_text = KIMI_HOOK_BLOCK_RE.sub(lambda _match: block, text)
     else:
         sep = "\n" if text and not text.endswith("\n") else ""
         gap = "\n" if text.strip() else ""
-        new_text = text + sep + gap + KIMI_HOOK_BLOCK
+        new_text = text + sep + gap + block
 
     try:
         tomllib.loads(new_text)
@@ -1395,7 +1432,7 @@ def install_zcode_hook(settings: Path, remove: bool = False) -> str:
     if not isinstance(hooks, dict):
         hooks = {}
         data["hooks"] = hooks
-    ours = lambda h: isinstance(h, dict) and h.get("command") == HOOK_COMMAND  # noqa: E731
+    ours = lambda h: isinstance(h, dict) and _our_hook_command(h.get("command") or "")  # noqa: E731
     wanted = {"UserPromptSubmit": None, "PreToolUse": PRE_TOOL_MATCHER, "Stop": None}
     changed = False
     if "events" in hooks:
@@ -1414,16 +1451,15 @@ def install_zcode_hook(settings: Path, remove: bool = False) -> str:
             target[event] = entries
         mine = [e for e in entries if isinstance(e, dict) and isinstance(e.get("hooks"), list)
                 and any(ours(h) for h in e["hooks"])]
-        if remove:
+        stale = any(h.get("command") != hook_command() for e in mine for h in e.get("hooks", []) if ours(h))
+        if remove or stale:
             for e in mine:
                 e["hooks"] = [h for h in e["hooks"] if not ours(h)]
-            target[event] = [e for e in entries if isinstance(e, dict) and e.get("hooks")]
+            target[event] = entries = [e for e in entries if isinstance(e, dict) and e.get("hooks")]
             changed = changed or bool(mine)
-        elif not mine:
-            entry = {"hooks": [{"type": "command", "command": HOOK_COMMAND, "timeout": 10}]}
-            if matcher:
-                entry = {"matcher": matcher, **entry}
-            entries.append(entry)
+            mine = []
+        if not remove and not mine:
+            entries.append(_hook_handler(matcher))
             changed = True
     if not changed:
         return "not_installed" if remove else "already_installed"
@@ -1444,7 +1480,7 @@ def cmd_install_hook(args, project, catalog):
         else:
             settings = project.root / ".zcode" / "config.json"
         status = install_zcode_hook(settings, remove=args.remove)
-        out({"status": status, "settings": str(settings), "command": HOOK_COMMAND,
+        out({"status": status, "settings": str(settings), "command": hook_command(),
              "next": "Takes effect in new ZCode sessions: restart ZCode."})
         return 0
     if project.agent.name == "kimi" or (args.settings and Path(args.settings).suffix == ".toml"):
@@ -1454,7 +1490,7 @@ def cmd_install_hook(args, project, catalog):
             kimi_home = Path(os.environ["KIMI_CODE_HOME"]) if os.environ.get("KIMI_CODE_HOME") else Path.home() / ".kimi-code"
             settings = kimi_home / "config.toml"
         status = install_kimi_hook(settings, remove=args.remove)
-        out({"status": status, "settings": str(settings), "command": HOOK_COMMAND,
+        out({"status": status, "settings": str(settings), "command": hook_command(),
              "next": "Takes effect in new Kimi Code sessions: restart Kimi Code."})
         return 0
     if project.agent.name == "agy":
@@ -1465,7 +1501,7 @@ def cmd_install_hook(args, project, catalog):
         else:
             settings = project.root / ".agents" / "hooks.json"
         status = install_agy_hook(settings, remove=args.remove)
-        out({"status": status, "settings": str(settings), "command": HOOK_COMMAND,
+        out({"status": status, "settings": str(settings), "command": hook_command(),
              "next": "Takes effect in new agy sessions: restart agy (a project hooks.json loads once the folder is trusted)."})
         return 0
     if args.settings:
@@ -1475,7 +1511,7 @@ def cmd_install_hook(args, project, catalog):
     else:
         settings = project.root / ".claude" / "settings.json"
     status = install_hook(settings, remove=args.remove)
-    out({"status": status, "settings": str(settings), "command": HOOK_COMMAND,
+    out({"status": status, "settings": str(settings), "command": hook_command(),
          "next": "Takes effect in new Claude Code sessions (or open /hooks once in a running one)."})
     return 0
 

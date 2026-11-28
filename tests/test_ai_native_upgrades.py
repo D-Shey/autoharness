@@ -246,6 +246,38 @@ def test_verify_run_kills_process_tree_on_timeout(tmp_path: Path):
     assert alive is False
 
 
+def test_verify_run_discards_output_past_the_capture_cap(tmp_path: Path):
+    proj_root = tmp_path / "proj"
+    proj_root.mkdir()
+    proj = Project(proj_root, "claude")
+    task = proj.init_task("Capped output", mode="light")
+    script = tmp_path / "flood.py"
+    script.write_text(
+        "import sys\nfor _ in range(40000):\n    sys.stdout.write('x' * 1000)\n",
+        encoding="utf-8",
+    )
+    res = runs.run(task, f'"{sys.executable}" "{script}"', timeout=30)
+    assert res["passed"] is True
+    log = Path(res["log"]).read_bytes()
+    assert len(log) < runs.MAX_RUN_CAPTURE * 3
+    assert b"bytes omitted" in log
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows job memory limit")
+def test_verify_run_refuses_a_child_that_would_commit_the_machine(tmp_path: Path):
+    script = tmp_path / "alloc.py"
+    script.write_text("print(len(bytearray(800 * 1024 * 1024)))\n", encoding="utf-8")
+    code, output, timed_out = runs._run_shell_command(
+        f'"{sys.executable}" "{script}"',
+        tmp_path,
+        timeout=30,
+        memory_limit=256 * 1024 * 1024,
+    )
+    assert timed_out is False
+    assert code != 0, output
+    assert b"838860800" not in output
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Object KILL_ON_JOB_CLOSE verification")
 def test_verify_run_kills_grandchild_when_parent_killed_abruptly(tmp_path: Path):
     import subprocess

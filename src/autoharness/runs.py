@@ -20,6 +20,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
@@ -28,6 +29,10 @@ from autoharness import evidence, transactions
 from autoharness.env import HarnessError, Task
 
 DEFAULT_TIMEOUT = 600
+# one check must not be able to commit the whole machine, or keep every byte it prints
+RUN_JOB_MEMORY = 8 * 1024 ** 3
+MAX_RUN_CAPTURE = 2 * 1024 * 1024
+_CREATE_SUSPENDED = 0x00000004
 PRESERVE = "preserve"
 VERDICTS = ("met", "partial", "missing", "contradicts")
 # where a numbered item may start: `1 a; 2 b`, `intro: 1 a`, `1. a 2. b`, `Часть 1: a; Часть 2: b`
@@ -374,6 +379,22 @@ def skim_output(output: str, exit_code: int | None = 0, budget_chars: int = 2500
 
 JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS = 9
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x100
+JOB_OBJECT_LIMIT_JOB_MEMORY = 0x200
+_TH32CS_SNAPTHREAD = 0x00000004
+_THREAD_SUSPEND_RESUME = 0x0002
+
+
+class _THREADENTRY32(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ThreadID", wintypes.DWORD),
+        ("th32OwnerProcessID", wintypes.DWORD),
+        ("tpBasePri", ctypes.c_long),
+        ("tpDeltaPri", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+    ]
 
 
 class _IO_COUNTERS(ctypes.Structure):
@@ -427,11 +448,44 @@ def _win32_kernel32():
     k32.TerminateJobObject.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
+    k32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenThread.restype = wintypes.HANDLE
+    k32.ResumeThread.argtypes = [wintypes.HANDLE]
+    k32.ResumeThread.restype = wintypes.DWORD
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    k32.Thread32First.restype = wintypes.BOOL
+    k32.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    k32.Thread32Next.restype = wintypes.BOOL
     return k32
 
 
-def _attach_kill_on_close_job(proc: subprocess.Popen[bytes]) -> int | None:
-    """Bind a Windows child process to a Job Object with KILL_ON_JOB_CLOSE so OS reaps the tree if parent dies."""
+def _resume_suspended(pid: int) -> None:
+    """Resume threads of a process started with CREATE_SUSPENDED, after it is inside the job."""
+    k32 = _win32_kernel32()
+    if k32 is None:
+        return
+    snap = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return
+    try:
+        entry = _THREADENTRY32()
+        entry.dwSize = ctypes.sizeof(_THREADENTRY32)
+        ok = k32.Thread32First(snap, ctypes.byref(entry))
+        while ok:
+            if entry.th32OwnerProcessID == pid:
+                thread = k32.OpenThread(_THREAD_SUSPEND_RESUME, False, entry.th32ThreadID)
+                if thread:
+                    k32.ResumeThread(thread)
+                    k32.CloseHandle(thread)
+            ok = k32.Thread32Next(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+
+
+def _attach_kill_on_close_job(proc: subprocess.Popen[bytes], memory_limit: int | None = None) -> int | None:
+    """Bind a Windows child to a job before it runs: the tree dies with the parent, and cannot commit the machine."""
     if os.name != "nt" or not getattr(proc, "_handle", None):
         return None
     try:
@@ -442,15 +496,22 @@ def _attach_kill_on_close_job(proc: subprocess.Popen[bytes]) -> int | None:
         if not job:
             return None
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if memory_limit:
+            flags |= JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            info.JobMemoryLimit = memory_limit
+            info.ProcessMemoryLimit = memory_limit
+        info.BasicLimitInformation.LimitFlags = flags
         if not k32.SetInformationJobObject(
-            job,
-            JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
-            ctypes.byref(info),
-            ctypes.sizeof(info),
+            job, JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS, ctypes.byref(info), ctypes.sizeof(info),
         ):
-            k32.CloseHandle(job)
-            return None
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(
+                job, JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS, ctypes.byref(info), ctypes.sizeof(info),
+            ):
+                k32.CloseHandle(job)
+                return None
         if not k32.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc._handle))):
             k32.CloseHandle(job)
             return None
@@ -503,8 +564,43 @@ def _kill_process_tree(proc: subprocess.Popen[bytes], job_handle: int | None = N
             pass
 
 
-def _run_shell_command(command: str, cwd: Path, timeout: float) -> tuple[int | None, bytes, bool]:
-    """Execute `command` in its own process group/job object and reap the entire tree on exit or timeout."""
+def _drain_capped(stream, limit: int) -> bytes:
+    """Read a pipe to EOF, keeping at most `limit` bytes so a noisy command cannot fill RAM."""
+    if stream is None:
+        return b""
+    head = bytearray()
+    tail = bytearray()
+    omitted = 0
+    half = max(1, limit // 2)
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        if len(head) < half:
+            take = half - len(head)
+            head += chunk[:take]
+            chunk = chunk[take:]
+        if not chunk:
+            continue
+        tail += chunk
+        if len(tail) > half:
+            omitted += len(tail) - half
+            del tail[:len(tail) - half]
+    if omitted <= 0:
+        return bytes(head + tail)
+    note = f"\n... [{omitted} bytes omitted] ...\n".encode("ascii")
+    return bytes(head) + note + bytes(tail)
+
+
+def _run_shell_command(command: str, cwd: Path, timeout: float,
+                       memory_limit: int | None = None) -> tuple[int | None, bytes, bool]:
+    """Execute `command` in its own process group/job and reap the tree on exit, timeout, or parent death.
+
+    On Windows the process is created suspended and placed in the job before it runs, so `cmd /c`
+    cannot spawn pytest (or uv) outside the job. A cancelled or timed-out check then takes the
+    grandchildren with it instead of leaving them on the CPU. The job also refuses to commit more
+    than `memory_limit` bytes, and only a capped slice of the output is kept.
+    """
     popen_kw: dict = {
         "shell": True,
         "cwd": cwd,
@@ -512,23 +608,50 @@ def _run_shell_command(command: str, cwd: Path, timeout: float) -> tuple[int | N
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
     }
+    suspended = False
     if os.name == "nt":
-        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED
+        suspended = True
+        if memory_limit is None:
+            memory_limit = RUN_JOB_MEMORY
     else:
         popen_kw["start_new_session"] = True
+        memory_limit = None
     proc = subprocess.Popen(command, **popen_kw)
     job_handle: int | None = None
-    try:
-        job_handle = _attach_kill_on_close_job(proc)
-        stdout, stderr = proc.communicate(timeout=timeout)
-        return proc.returncode, (stdout or b"") + (stderr or b""), False
-    except subprocess.TimeoutExpired:
-        _kill_process_tree(proc, job_handle)
+    stdout_box: list[bytes] = []
+    stderr_box: list[bytes] = []
+
+    def _read(stream, box: list[bytes]) -> None:
         try:
-            stdout, stderr = proc.communicate(timeout=5)
-        except (subprocess.TimeoutExpired, OSError, ValueError):
-            stdout, stderr = b"", b""
-        return None, (stdout or b"") + (stderr or b""), True
+            box.append(_drain_capped(stream, MAX_RUN_CAPTURE))
+        except (OSError, ValueError):
+            box.append(b"")
+
+    try:
+        job_handle = _attach_kill_on_close_job(proc, memory_limit)
+        threads = [
+            threading.Thread(target=_read, args=(proc.stdout, stdout_box), daemon=True),
+            threading.Thread(target=_read, args=(proc.stderr, stderr_box), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        if suspended:
+            _resume_suspended(proc.pid)
+        timed_out = False
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_process_tree(proc, job_handle)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for thread in threads:
+            thread.join(timeout=5)
+        output = (stdout_box[0] if stdout_box else b"") + (stderr_box[0] if stderr_box else b"")
+        return (None if timed_out else proc.returncode), output, timed_out
     except BaseException:
         _kill_process_tree(proc, job_handle)
         try:

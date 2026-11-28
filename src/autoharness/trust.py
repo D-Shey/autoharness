@@ -956,7 +956,21 @@ def _sent(name: tuple[str, ...], call: ast.Call, clients: set[str]) -> list[ast.
     return []
 
 
+# CPython's parser commits memory before it raises MemoryError. A line of hundreds of
+# thousands of `+` or unary `-` has filled the machine; past this it is not reviewed.
+_PY_PARSE_OPERATORS = 10_000
+
+
+def _python_too_large_to_parse(text: str) -> bool:
+    for line in text.splitlines():
+        if line.count("+") + line.count("-") > _PY_PARSE_OPERATORS:
+            return True
+    return False
+
+
 def _python_findings(text: str) -> list[tuple[str, str, int]]:
+    if _python_too_large_to_parse(text):
+        return []
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError, MemoryError):  # too deeply nested for the parser (ast docs)

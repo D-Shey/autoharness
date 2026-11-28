@@ -4,7 +4,7 @@ import pytest
 
 from autoharness import agents
 from autoharness.cli import _configure_zcode_autonomous_directives
-from autoharness.hooks import install_zcode_hook
+from autoharness.hooks import hook_command, install_zcode_hook
 
 
 def test_zcode_agent_registered():
@@ -111,7 +111,7 @@ def test_install_zcode_hook_setting_json(tmp_path):
     data = json.loads(setting_file.read_text("utf-8"))
     assert data["hooks"]["enabled"] is True
     assert len(data["hooks"]["events"]["PreToolUse"]) == 1
-    assert data["hooks"]["events"]["PreToolUse"][0]["hooks"][0]["command"] == "autoharness hook"
+    assert data["hooks"]["events"]["PreToolUse"][0]["hooks"][0]["command"] == hook_command()
 
     # Repeated install -> already_installed
     assert install_zcode_hook(setting_file, remove=False) == "already_installed"

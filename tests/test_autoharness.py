@@ -1715,10 +1715,11 @@ def test_install_hook_merges_and_removes_cleanly(tmp_path, capsys):
         assert code == 0
     data = json.loads(settings.read_text("utf-8"))
     assert data["model"] == "opus"
+    command = cli.hook_command()
     cmds = [h["command"] for e in data["hooks"]["UserPromptSubmit"] for h in e["hooks"]]
-    assert cmds.count("autoharness hook") == 1 and "echo mine" in cmds
+    assert cmds.count(command) == 1 and "echo mine" in cmds
     pre = data["hooks"]["PreToolUse"]
-    assert len(pre) == 1 and pre[0]["matcher"] == cli.PRE_TOOL_MATCHER and pre[0]["hooks"][0]["command"] == "autoharness hook"
+    assert len(pre) == 1 and pre[0]["matcher"] == cli.PRE_TOOL_MATCHER and pre[0]["hooks"][0]["command"] == command
     code, res = cli_json(capsys, "--project", str(proj_dir), "install-hook", "--settings", str(settings), "--remove")
     data = json.loads(settings.read_text("utf-8"))
     assert [h["command"] for e in data["hooks"]["UserPromptSubmit"] for h in e["hooks"]] == ["echo mine"]
@@ -1882,9 +1883,15 @@ def test_install_hook_for_agy_writes_its_hooks_json(project, capsys):
     data = json.loads(hooks_file.read_text("utf-8"))
     assert data["lint"] == mine["lint"]
     ours = data["autoharness"]
-    assert ours["PreInvocation"][0]["command"] == "autoharness hook"
+    command = cli.agy_hook_command()
+    assert ours["PreInvocation"][0]["command"] == command
     assert ours["PreToolUse"][0]["matcher"] == cli.AGY_PRE_TOOL_MATCHER
-    assert ours["Stop"][0]["command"] == "autoharness hook"
+    assert ours["PreToolUse"][0]["hooks"][0]["command"] == command
+    assert ours["Stop"][0]["command"] == command
+    if os.name == "nt":
+        assert command.endswith("-m autoharness hook")
+        assert "autoharness.exe" not in command.lower()
+        assert command.split(" -m ", 1)[0].strip('"').lower().endswith("python.exe")
     assert {"write_file", "edit_file", "write_to_file", "run_command", "call_mcp_tool"} <= set(cli.AGY_PRE_TOOL_MATCHER.split("|"))
     assert not (project.root / ".claude").exists()
     code, res = cli_json(capsys, "--project", root, "--agent", "agy", "install-hook", "--remove")
@@ -1916,7 +1923,14 @@ def test_install_hook_for_kimi_writes_config_toml(project, capsys, tmp_path):
     assert 'event = "PreToolUse"' in content
     assert 'event = "Stop"' in content
     assert f'matcher = "{cli.KIMI_PRE_TOOL_MATCHER}"' in content
-    assert f'command = "{cli.HOOK_COMMAND}"' in content
+    assert "-m autoharness hook" in content or f'command = "{cli.HOOK_COMMAND}"' in content
+
+    # replacing an older block must keep Windows paths valid TOML (re.sub eats backslashes)
+    config_file.write_text(content.replace("-m autoharness hook", "autoharness hook", 1), "utf-8")
+    code, res = cli_json(capsys, "--project", root, "--agent", "kimi", "install-hook", "--settings", str(config_file))
+    assert code == 0 and res["status"] == "installed"
+    import tomllib
+    tomllib.loads(config_file.read_text("utf-8"))
 
     # 4. Remove
     code, res = cli_json(capsys, "--project", root, "--agent", "kimi", "install-hook", "--settings", str(config_file), "--remove")
