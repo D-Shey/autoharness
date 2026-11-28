@@ -148,7 +148,15 @@ def _do_cv2_contour_extract(
     import numpy as np
 
     thresh_val = max(0.01, min(0.99, float(threshold)))
-    img = cv2.imread(str(img_path))
+    img = None
+    try:
+        buf = np.fromfile(str(img_path), dtype=np.uint8)
+        if buf.size > 0:
+            img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    except OSError:
+        img = None
+    if img is None:
+        img = cv2.imread(str(img_path))
     if img is None:
         return {"error": f"Failed to load image: {img_path}"}
     h, w = img.shape[:2]
@@ -243,6 +251,19 @@ def _run_system_python_image_extract(
         shutil.which("python3") or "",
         shutil.which("py") or "",
     ]
+    for p_dir in os.environ.get("PATH", "").split(os.pathsep):
+        if not p_dir:
+            continue
+        for exe_name in ("python.exe", "python3.exe", "python", "python3"):
+            cand = Path(p_dir) / exe_name
+            if cand.is_file():
+                candidates.append(str(cand))
+    for base_cand in (
+        Path(sys.base_prefix) / "python.exe",
+        Path(sys.base_prefix) / "bin" / "python3",
+    ):
+        if base_cand.is_file():
+            candidates.append(str(base_cand))
     seen = set()
     child_env = os.environ.copy()
     child_env["AUTOHARNESS_STENCIL_CHILD"] = "1"
@@ -263,24 +284,29 @@ try:
     import cv2, numpy
     from autoharness.stencil import _do_cv2_contour_extract
     res = _do_cv2_contour_extract(p, threshold=thresh, max_points=mp)
-    print(json.dumps(res))
-    sys.exit(0)
+    if isinstance(res, dict) and "error" not in res:
+        print(json.dumps(res))
+        sys.exit(0)
 except Exception:
     pass
 
 try:
     from autoharness.stencil import extract_image_wireframe
     res = extract_image_wireframe(p)
-    print(json.dumps(res))
-    sys.exit(0)
+    if isinstance(res, dict) and "error" not in res:
+        print(json.dumps(res))
+        sys.exit(0)
 except Exception:
-    sys.exit(1)
+    pass
+sys.exit(1)
 """
             proc = subprocess.run(
                 [py_bin, "-c", code], capture_output=True, text=True, timeout=15, env=child_env,
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                return json.loads(proc.stdout.strip())
+                parsed = json.loads(proc.stdout.strip())
+                if isinstance(parsed, dict) and "error" not in parsed:
+                    return parsed
         except (OSError, subprocess.SubprocessError, ValueError):
             continue
     return None
@@ -507,6 +533,8 @@ def scan_stencil(
         return extracted
 
     content = extracted["stencil"]
+    if isinstance(content, dict) and "error" in content:
+        return {"status": "error", "error": str(content["error"])}
     summary: dict[str, Any] = {"mode": extracted["mode"]}
     if isinstance(content, dict):
         if "dimensions" in content:
