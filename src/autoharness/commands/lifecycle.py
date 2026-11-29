@@ -324,7 +324,7 @@ def cmd_teardown(args, project, catalog):
     result = task.teardown(policy)
     try:
         from autoharness import swarm
-        swarm.WorktreeManager(project.root).cleanup_stale_worktrees()
+        swarm.SwarmWorktreeManager(project.root).cleanup_stale_worktrees()
     except OSError:
         pass
     lessons.settle(task, result["kept"]["skills"], learned)

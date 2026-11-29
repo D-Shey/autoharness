@@ -65,9 +65,9 @@
 
 ---
 
-## 🚀 Roadmap v1.3.0 (Дайджест 27.11.2026)
+## 🚀 Roadmap v1.3.0 (Дайджесты 27–28.11.2026)
 
-> Сформировано по итогам недельного среза [harness_weekly_2026-11-27_143227.md](file:///D:/Projects/hackathon/harness_news/output/history/harness_weekly_2026-11-27_143227.md) и высокоприоритетных находок базы (`imp >= 4`).
+> Сформировано по итогам недельных срезов [harness_weekly_2026-11-27_143227.md](file:///D:/Projects/hackathon/harness_news/output/history/harness_weekly_2026-11-27_143227.md), [harness_weekly_2026-11-28_205549.md](file:///D:/Projects/hackathon/harness_news/output/history/harness_weekly_2026-11-28_205549.md) и высокоприоритетных находок базы (`imp >= 4`).
 
 | Инициатива | Компонент | Приоритет | Статус | Первоисточник / Вдохновение |
 |---|---|---|---|---|

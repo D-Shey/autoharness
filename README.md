@@ -453,6 +453,12 @@ AutoHarness integrates key architectural innovations from Google Research's **Ha
 - **Two-Sided Peer Review Challenge**: Arbitrates critic claims against author defenses and code evidence, synthesizing consensus resolutions (`overruled`, `compromise`, `upheld`).
 - **Sentinel TDD Red/Green Discipline**: Enforces that bug-reproducing tests fail cleanly (RED phase) before implementation and verifies the transition to GREEN after code changes.
 
+### 18. Execution Quality, Hindsight Replay & State-Bound Verification
+- **Post-Verification Diff Minimization (DRA) & Worktree Hygiene**: `evidence.add_diff` flags residual debug/whitespace-only diffs (`analyze_diff_residue`), and `teardown` prunes stale git worktrees (`cleanup_stale_worktrees`).
+- **Structural Shell/DB Consequence Analysis & Failure Capture**: `consequence.py` inspects shell pipelines and destructive SQL/DB patterns; failed `verify run` executions capture `failure_capture` tails for post-mortem analysis.
+- **Hindsight Replay & Offline Run Pruning**: `lessons.extract_hindsight_lessons` surfaces `failed -> passed` recovery transitions at `teardown`, while `runs.summary` includes `pruned_runs` folding older runs.
+- **Deterministic Step Enforcement & State-Bound Verification**: `cmd_brief` records `enforced_steps` (`sentinel.enforce_required_steps`), `evidence.add` attaches `inputs_digest` and `visual_check` (`verify_visual_artifact`) for `.svg`/`.png` deliverables, and `critic_prompt` includes `qa_handoff` packets.
+
 ## Security in short
 
 - Only what passed the trust check, or what the user said "yes" to, is installed.

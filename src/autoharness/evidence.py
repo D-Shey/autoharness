@@ -352,6 +352,14 @@ def add(task: Task, path: Path, kind: str, note: str = "", extra: dict | None = 
         if dest.suffix.lower() in (".svg", ".png"):
             from autoharness import verification
             item["visual_check"] = verification.verify_visual_artifact(dest)
+        latest_stencil = next((e for e in reversed(items) if e.get("kind") == "stencil"), None)
+        if latest_stencil and latest_stencil.get("file"):
+            from autoharness import stencil as _stencil
+            proj_root = getattr(task, "project", None).root if getattr(task, "project", None) else task.dir.parent.parent.parent
+            s_chk = _stencil.check_stencil(latest_stencil["file"], dest, project_root=proj_root)
+            item["stencil_check"] = s_chk
+            if s_chk.get("conforms") is False:
+                task.log(f"stencil check FAILED for #{item['n']}: {s_chk.get('error', 'non-conforming')}")
         item["inputs_digest"] = compute_inputs_digest([dest], extra={"kind": kind, "sha256": item["sha256"]})
     # a round is one whole result and its close-ups or parts; with images the author may not say which is which
     if kind in ("result", "component") and (closeup or (not item.get("proof") and _is_closeup(size, whole))):
@@ -1270,10 +1278,15 @@ def critic_prompt(catalog, task: Task, dispute: str = "") -> dict:
         "Facts the author took from the reference (check a few of them against the reference yourself: a wrong "
         "fact is a difference of its own). Check the result against each fact:\n" + listing(facts) + "\n")
     stencils = [e for e in info.get("evidence", []) if e["kind"] == "stencil"]
+    stencil_failures = [
+        f"- evidence #{e['n']} ({Path(e['file']).name}): {e['stencil_check'].get('error', 'failed stencil check')}"
+        for e in results if (e.get("stencil_check") or {}).get("conforms") is False
+    ]
     stencils_text = "" if not stencils else (
         "Structural stencil / skeleton extracted from reference (the architectural blueprint, schema, AST stub, "
         "or contour framework the result must structurally conform to). Check the result against each stencil:\n"
-        + listing(stencils) + "\n")
+        + listing(stencils) + "\n"
+        + ("Automated stencil conformance check FAILED on:\n" + "\n".join(stencil_failures) + "\n" if stencil_failures else ""))
     components = [e for e in info.get("evidence", []) if e["kind"] == "component"]
     components_text = "" if not components else (
         "Components built and verified in isolation before assembly:\n" + listing(components) + "\n")

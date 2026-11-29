@@ -4,6 +4,23 @@ All notable changes to AutoHarness are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Post-Verification Diff Minimization (DRA)** (`evidence.py`): `analyze_diff_residue` integrated into `add_diff` to detect residual debug prints, unused edits, and whitespace-only diffs.
+- **Deterministic Git Worktree Hygiene** (`swarm.py`, `commands/lifecycle.py`): `cleanup_stale_worktrees` invoked automatically during `teardown`.
+- **Structural Shell/Bash & DB Risk Analysis** (`consequence.py`): structural command analysis and reversibility tiering integrated into `hooks.py` and `gateway.py`.
+- **Hindsight Replay & Failure Capture** (`lessons.py`, `sentinel.py`, `runs.py`, `commands/lifecycle.py`): `capture_failure_context` on failed `verify run` executions, enriched `friction` reports, and `extract_hindsight_lessons` surfaced at `teardown`.
+- **Offline Run History Pruning** (`context_pruning.py`, `runs.py`): `prune_stale_runs` included in `runs.summary` to fold older runs into compact summaries.
+- **Deterministic Skill & Step Enforcement** (`sentinel.py`, `commands/briefing.py`): `detect_required_capabilities` and `enforce_required_steps` integrated into `cmd_brief`.
+- **State-Bound Verification Receipts & Visual Artifact Critic** (`evidence.py`, `verification.py`): `compute_inputs_digest`, `verify_state_bound_receipt`, and `verify_visual_artifact` wired into `evidence.add` for `.svg`/`.png` deliverables.
+- **Closed-Loop QA Handoff Packet** (`reviewers.py`, `evidence.py`): `build_qa_handoff_packet` attached to `critic_prompt` outputs.
+
+### Fixed
+- **Stencil Image Contour Extraction** (`stencil.py`):
+  - Decode image files via `np.fromfile` + `cv2.imdecode` so non-ASCII/Cyrillic paths on Windows load reliably.
+  - Iterate all Python interpreters on `PATH` and `sys.base_prefix`, skipping interpreters that lack `cv2`/`PIL` or return errors, and refuse to save broken `{"error": ...}` stencil files.
+
 ## [1.2.0] - 2026-11-22
 
 Comprehensive architectural update integrating major industry patterns and companion spec-driven toolchain compatibility:

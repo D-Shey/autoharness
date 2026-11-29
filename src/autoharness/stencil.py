@@ -642,6 +642,9 @@ def check_stencil(stencil_path_or_id: str | Path, target_path: Path, project_roo
     if not target_path.is_file():
         return {"status": "error", "error": f"Target not found: {target_path}"}
 
+    if target_path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"):
+        return {"status": "ok", "conforms": True, "type": "raster_artifact"}
+
     stencil_text = s_path.read_text("utf-8", errors="replace").strip()
     target_text = target_path.read_text("utf-8", errors="replace").strip()
 

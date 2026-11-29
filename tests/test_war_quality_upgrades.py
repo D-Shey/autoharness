@@ -113,3 +113,39 @@ def test_pipeline_wiring_runs_evidence_and_lessons(tmp_path: Path) -> None:
     ev = evidence.add(t, svg, "result")
     assert ev["visual_check"]["passed"] is True
     assert ev["inputs_digest"]
+
+
+def test_evidence_add_runs_domain_agnostic_stencil_check(tmp_path: Path) -> None:
+    import json
+    task_dir = tmp_path / ".autoharness" / "tasks" / "t2"
+    task_dir.mkdir(parents=True)
+    stencil_file = tmp_path / "schema_stencil.json"
+    stencil_file.write_text(json.dumps({"blueprint": {"type": "object", "required": ["id", "title"]}}), encoding="utf-8")
+    state: dict = {
+        "runs": [],
+        "evidence": [{"n": 1, "kind": "stencil", "file": str(stencil_file), "media": "text"}],
+        "reviews": [],
+        "brief": {},
+    }
+
+    class _Proj:
+        root = tmp_path
+
+    class _Task:
+        dir = task_dir
+        project = _Proj()
+
+        def info(self) -> dict:
+            return state
+
+        def _update_info(self, **kw) -> None:
+            state.update(kw)
+
+        def log(self, _msg: str) -> None:
+            pass
+
+    bad_json = tmp_path / "payload.json"
+    bad_json.write_text('{"id": 1}', encoding="utf-8")
+    ev = evidence.add(_Task(), bad_json, "result")
+    assert ev["stencil_check"]["conforms"] is False
+    assert "title" in ev["stencil_check"]["error"]
