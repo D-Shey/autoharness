@@ -22,8 +22,8 @@ from autoharness.env import HarnessError
 from autoharness.mcp_client import PROTOCOL_VERSIONS, McpError, make_client, withheld_env
 
 INSTRUCTIONS = ("Servers added with `autoharness add mcp` appear here without a restart. In Code Mode, call "
-                "harness_search to find typed TypeScript signatures, and harness_execute(code) to run scripts in "
-                "an isolated sandbox. You can also call harness_tools to see raw schemas, "
+                "harness_search to find typed TypeScript signatures, and harness_execute(code) to run JavaScript in "
+                "a Node.js process with restricted permissions (not an OS sandbox). You can also call harness_tools to see raw schemas, "
                 "harness_call(server, tool, arguments), or native <server>__<tool> tools directly.")
 META_TOOLS = [
     {"name": "harness_tools",
@@ -52,7 +52,7 @@ META_TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "query": {"type": "string", "description": "Search term matching server, tool name, or description."}}}},
     {"name": "harness_execute",
-     "description": "Execute JavaScript/TypeScript code in an isolated sandbox with RPC access to all added MCP "
+     "description": "Execute JavaScript code in a Node.js process with restricted permissions (not an OS sandbox), with RPC access to all added MCP "
                     "servers via the global `mcp` object (e.g. `await mcp.server.tool(args)`). Combines chains of "
                     "calls, loops, and data aggregation in a single step without context bloat or secret leakage.",
      "inputSchema": {"type": "object", "properties": {
@@ -301,8 +301,8 @@ def discover_lazy_skills(project_root: Path, query: str = "") -> list[dict[str, 
         for skill_dir in sorted(base.iterdir()):
             if not skill_dir.is_dir():
                 continue
-            skill_md = skill_dir / "SKILL.md"
-            if not skill_md.is_file():
+            skill_md = (skill_dir / "SKILL.md").resolve()
+            if not skill_md.is_relative_to(root) or not skill_md.is_file():
                 continue
             raw_head = skill_md.read_text(encoding="utf-8", errors="replace")[:2048]
             fm_name, fm_desc = _parse_skill_frontmatter(raw_head)
@@ -722,581 +722,758 @@ class Gateway:
         except Exception as e:
             return _text(f"tool call failed on {server!r}: {e}", True)
 
+    def _safe_project_path(self, value: str | Path, *, recursive: bool = False) -> Path:
+        """Resolve client paths before filesystem access, including existing symlink parents.
+
+        This guards static paths; it is not an OS boundary against concurrent filesystem changes.
+        """
+        if self.project is None:
+            raise ValueError("No project root configured for filesystem access.")
+        root = self.project.resolve()
+        path = (root / value).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError(f"Path outside project boundary: {value}")
+        if recursive and path.is_dir():
+            for directory, dirs, files in os.walk(path, followlinks=False):
+                for entry in dirs + files:
+                    candidate = Path(directory) / entry
+                    if not candidate.resolve().is_relative_to(root):
+                        raise ValueError(f"Path outside project boundary: {candidate}")
+                # These dependency/cache trees are excluded by project scanners as well.
+                dirs[:] = [d for d in dirs if d not in {".git", ".venv", "venv", "node_modules", "__pycache__"}]
+        return path
+
+    def _validate_file_arguments(self, name: str, args: dict) -> dict:
+        """Keep file arguments and persisted metadata paths inside the configured project."""
+        args = dict(args)
+        file_tools = {
+            "harness_history_search", "harness_memory_search", "harness_memory_reconcile",
+            "harness_codemap", "harness_slots", "harness_drive_status", "harness_drive_run",
+            "harness_permissions_status", "harness_permissions_enable", "harness_compress_output",
+            "harness_sentinel_verify", "harness_sentinel_snapshot", "harness_sentinel_rollback",
+            "harness_compact_session", "harness_session_status", "harness_openspec_status",
+            "harness_openspec_sync", "harness_ontology", "harness_truth_audit",
+        }
+        if self.project and (name in file_tools or name.startswith("harness_swarm_")):
+            self._safe_project_path(".autoharness", recursive=True)
+        if name == "harness_codemap":
+            args["path"] = str(self._safe_project_path(args.get("path") or ".", recursive=True))
+        elif name == "harness_slots" and args.get("action") == "diff" and args.get("target"):
+            args["target"] = str(self._safe_project_path(args["target"]))
+        elif name in {"harness_swarm_status", "harness_swarm_run", "harness_swarm_verify", "harness_swarm_receipts"} and args.get("plan_id"):
+            value = str(args["plan_id"])
+            direct = self._safe_project_path(value)
+            # The loader accepts either a project path or an ID under .autoharness/swarm.
+            if direct.is_file():
+                args["plan_id"] = str(direct)
+            else:
+                candidate = self._safe_project_path(Path(".autoharness/swarm") / f"{value}.json")
+                fallback = self._safe_project_path(Path(".autoharness/swarm") / value)
+                args["plan_id"] = str(candidate if candidate.is_file() else fallback)
+        elif name == "harness_compact_session":
+            if args.get("transcript_path"):
+                args["transcript_path"] = str(self._safe_project_path(args["transcript_path"]))
+            if args.get("session_id"):
+                sid = str(args["session_id"])
+                if Path(sid).name != sid or "/" in sid or "\\" in sid or ":" in sid or sid in {".", ".."}:
+                    raise ValueError(f"Path outside project boundary: invalid session ID {sid!r}")
+                for suffix in (".full.jsonl", ".compact.jsonl"):
+                    self._safe_project_path(Path(".autoharness/folded") / f"{sid}{suffix}")
+        if name.startswith("harness_sentinel_"):
+            if self.project:
+                self._safe_project_path(".", recursive=True)
+            snap_id = args.get("snapshot_id")
+            if snap_id:
+                sid = str(snap_id)
+                if Path(sid).name != sid or "/" in sid or "\\" in sid or ":" in sid or sid in {".", ".."}:
+                    raise ValueError(f"Path outside project boundary: invalid snapshot ID {sid!r}")
+                self._safe_project_path(Path(".autoharness/snapshots") / f"{sid}.json")
+            if self.project and (name == "harness_sentinel_rollback" or args.get("auto_rollback")):
+                source = self._safe_project_path(
+                    Path(".autoharness/snapshots") / f"{snap_id}.json"
+                    if snap_id else ".autoharness/sentinel.json"
+                )
+                if source.is_file():
+                    try:
+                        payload = json.loads(source.read_text(encoding="utf-8"))
+                    except json.JSONDecodeError:
+                        payload = {}
+                    snapshot = payload if snap_id else payload.get("active_snapshot") if isinstance(payload, dict) else None
+                    if isinstance(snapshot, dict) and snapshot.get("id"):
+                        self._safe_project_path(Path(".autoharness/snapshots") / f"{snapshot['id']}_backup", recursive=True)
+        if name == "harness_simulate_action" and args.get("action_type") in {"file_delete", "file_modify"}:
+            args["target"] = str(self._safe_project_path(args.get("target") or "."))
+            self._safe_project_path(".", recursive=True)
+        if name in {"harness_slots", "harness_openspec_status", "harness_openspec_sync", "harness_permissions_enable"} and self.project:
+            # These tools discover files beneath the project rather than accepting one path.
+            self._safe_project_path(".", recursive=True)
+        return args
+
+    # Explicit allowlist of built-in dispatch targets; validate paths before lookup.
+    _HANDLERS: dict[str, str] = {
+        "harness_tools": "_handle_tools",
+        "harness_call": "_handle_call",
+        "harness_search": "_handle_search",
+        "harness_execute": "_handle_execute",
+        "harness_history_search": "_handle_history_search",
+        "harness_memory_search": "_handle_memory_search",
+        "harness_memory_reconcile": "_handle_memory_reconcile",
+        "harness_codemap": "_handle_codemap",
+        "harness_swarm_status": "_handle_swarm_status",
+        "harness_swarm_run": "_handle_swarm_run",
+        "harness_swarm_verify": "_handle_swarm_verify",
+        "harness_swarm_leases": "_handle_swarm_leases",
+        "harness_swarm_receipts": "_handle_swarm_receipts",
+        "harness_slots": "_handle_slots",
+        "harness_drive_status": "_handle_drive_status",
+        "harness_drive_run": "_handle_drive_run",
+        "harness_update_check": "_handle_update_check",
+        "harness_permissions_status": "_handle_permissions_status",
+        "harness_permissions_enable": "_handle_permissions_enable",
+        "harness_simulate_action": "_handle_simulate_action",
+        "harness_compress_output": "_handle_compress_output",
+        "harness_sentinel_verify": "_handle_sentinel_verify",
+        "harness_sentinel_snapshot": "_handle_sentinel_snapshot",
+        "harness_sentinel_rollback": "_handle_sentinel_rollback",
+        "harness_compact_session": "_handle_compact_session",
+        "harness_check_prompt_cache": "_handle_check_prompt_cache",
+        "harness_session_status": "_handle_session_status",
+        "harness_circuit_status": "_handle_circuit_status",
+        "harness_openspec_status": "_handle_openspec_status",
+        "harness_openspec_sync": "_handle_openspec_sync",
+        "harness_ontology": "_handle_ontology",
+        "harness_truth_audit": "_handle_truth_audit",
+        "harness_skills_list": "_handle_skills_list",
+        "harness_skill_load": "_handle_skill_load",
+        "harness_elicit": "_handle_elicit",
+    }
+
     def _call(self, params: dict) -> dict:
         name, args = params.get("name"), params.get("arguments") or {}
-        if name == "harness_tools":
-            return _text(json.dumps(self._describe(args.get("server")), ensure_ascii=False, indent=2))
-        if name == "harness_call":
-            return self._forward(args.get("server"), args.get("tool"), args.get("arguments") or {})
-        if name == "harness_search":
-            from autoharness import codegen
-            query = args.get("query")
-            with self._lock:
-                current_tools = {s: list(ts) for s, ts in self.tools.items()}
-            return _text(codegen.search_definitions(query, current_tools))
-        if name == "harness_execute":
-            from autoharness import sandbox
-            code = args.get("code") or ""
-            timeout = float(args.get("timeout") or 30.0)
-            res = sandbox.execute(code, forward_fn=self._forward, timeout=timeout)
-            if res.get("isError"):
-                return _text(res.get("error", "Code Mode execution failed"), error=True)
-            output = res.get("result")
-            text_repr = json.dumps(output, ensure_ascii=False, indent=2) if isinstance(output, (dict, list)) else str(output if output is not None else "undefined")
-            if res.get("logs"):
-                logs_repr = "\n".join(res["logs"])
-                text_repr = f"--- Logs ---\n{logs_repr}\n--- Result ---\n{text_repr}"
-            return _text(text_repr)
-        if name == "harness_history_search":
-            from autoharness.context_pruning import search_task_history
-            query = args.get("query") or ""
-            kind = args.get("kind") or "all"
-            max_matches = int(args.get("max_matches") or 5)
-            task_dir = None
-            if self.project:
-                tasks_dir = self.project / ".autoharness" / "tasks"
-                if tasks_dir.is_dir():
-                    task_dirs = sorted([d for d in tasks_dir.iterdir() if d.is_dir()])
-                    if task_dirs:
-                        task_dir = task_dirs[-1]
-            if not task_dir:
-                return _text("No active task history found on disk.")
-            matches = search_task_history(task_dir, query=query, kind=kind, max_matches=max_matches)
-            if not matches:
-                return _text(f"No matches found for query {query!r} in {kind} logs.")
-            snippets = []
-            for m in matches:
-                snippets.append(f"[{m['category']}] {m['source']} (line {m['line']}):\n{m['snippet']}")
-            return _text("\n\n".join(snippets))
-        if name == "harness_memory_search":
-            from autoharness import memory, vector
-            query = args.get("query") or ""
-            kind = args.get("kind")
-            mode = args.get("mode") or "hybrid"
-            limit = int(args.get("limit") or 5)
-            if not self.project:
-                return _text("No project root configured for memory search.")
-            con = memory.get_memory_db(self.project)
-            try:
-                if mode == "vector":
-                    results = vector.search_vectors(con, query, kind=kind, limit=limit)
-                elif mode == "fts":
-                    results = memory.search_memory(con, query, kind=kind, limit=limit)
-                else:  # hybrid
-                    results = vector.hybrid_search(con, query, kind=kind, limit=limit)
-            finally:
-                con.close()
-            if not results:
-                return _text(f"No memory entries found for query {query!r} in mode {mode!r}.")
-            formatted = []
-            for r in results:
-                score_str = f"RRF: {r.get('rrf_score')}" if "rrf_score" in r else (f"Vector: {r.get('vector_score')}" if "vector_score" in r else f"BM25: {r.get('score')}")
-                formatted.append(f"[{r['kind'].upper()}] {r['title']} (source: {r['source']}, {score_str}):\n{r['content']}")
-            return _text("\n\n---\n\n".join(formatted))
-        if name == "harness_memory_reconcile":
-            from autoharness import memory
-            if not self.project:
-                return _text("No project root configured for memory reconciliation.")
-            prune = bool(args.get("prune_orphans", False))
-            kind = args.get("kind")
-            raw_json = bool(args.get("raw_json", False))
-            res = memory.reconcile_memory_drift(self.project, prune_orphans=prune, kind=kind)
-            if raw_json:
-                return _text(json.dumps(res, indent=2, ensure_ascii=False))
-            report = memory.format_memory_reconcile_report(res)
-            return _text(report)
-        if name == "harness_codemap":
-            from autoharness import codemap
-            rel_path = args.get("path") or "."
-            query = args.get("query")
-            raw_json = bool(args.get("raw_json"))
-            check_policy = bool(args.get("policy"))
-            check_shims = bool(args.get("check_shims"))
-            check_arch = bool(args.get("arch"))
-            impact_sym = args.get("impact")
-            callers_sym = args.get("callers")
-            root = (self.project / rel_path) if self.project else Path(rel_path)
-            if check_shims:
-                shims = codemap.detect_anti_shims(root) if root.is_file() else codemap.scan_ast_policies(root, include_anti_shims=True)
-                shims_only = [v for v in shims if v.get("rule") in ("EMPTY_STUB_BODY", "TRIVIAL_RETURN_STUB", "NOT_IMPLEMENTED_STUB", "TRIVIAL_ASSERTION_CHEAT")]
-                if raw_json:
-                    return _text(json.dumps({"total_shims": len(shims_only), "shims": shims_only}, ensure_ascii=False, indent=2))
-                return _text(codemap.format_anti_shim_report(shims_only))
-            if check_policy:
-                violations = codemap.scan_ast_policies(root)
-                return _text(json.dumps({"total_violations": len(violations), "violations": violations}, ensure_ascii=False, indent=2))
-            cmap = codemap.generate_codemap(root)
-            if check_arch:
-                dep_graph = codemap.build_dependency_graph(cmap)
-                cycles = codemap.detect_architecture_cycles(dep_graph)
-                violations = codemap.detect_boundary_violations(dep_graph)
-                arch_data = {
-                    "modules_count": len(dep_graph["modules"]),
-                    "edges_count": len(dep_graph["edges"]),
-                    "cycles": cycles,
-                    "violations": violations,
-                    "dep_graph": dep_graph,
-                }
-                if raw_json:
-                    return _text(json.dumps(arch_data, ensure_ascii=False, indent=2))
-                return _text(codemap.format_architecture_report(arch_data))
-            if impact_sym:
-                call_graph = codemap.build_call_graph(cmap)
-                impact_data = codemap.analyze_impact(call_graph, impact_sym)
-                if raw_json:
-                    return _text(json.dumps(impact_data, ensure_ascii=False, indent=2))
-                return _text(codemap.format_impact_report(impact_data))
-            if callers_sym:
-                call_graph = codemap.build_call_graph(cmap)
-                callers = codemap.find_callers(call_graph, callers_sym)
-                return _text(json.dumps({"symbol": callers_sym, "callers_count": len(callers), "callers": callers}, ensure_ascii=False, indent=2))
-            if query:
-                matches = codemap.search_codemap(cmap, query)
-                if not matches:
-                    return _text(f"No symbols found matching {query!r}.")
-                return _text(json.dumps(matches, ensure_ascii=False, indent=2))
-            if raw_json:
-                return _text(json.dumps(cmap, ensure_ascii=False, indent=2))
-            return _text(codemap.format_codemap_tree(cmap))
-        if name == "harness_swarm_status":
-            from autoharness import swarm
-            plan_id = args.get("plan_id")
-            if not self.project:
-                return _text("No project root configured for swarm operations.")
-            if not plan_id:
-                plans = swarm.list_swarm_plans(self.project)
-                if not plans:
-                    return _text("No swarm plans found in .autoharness/swarm/.")
-                plan_id = plans[0]["id"]
-            try:
-                plan = swarm.load_swarm_plan(plan_id, self.project)
-                return _text(json.dumps(plan.to_dict(), ensure_ascii=False, indent=2))
-            except Exception as e:
-                return _text(f"Error loading swarm plan: {e}", error=True)
-        if name == "harness_swarm_run":
-            from autoharness import swarm
-            plan_id = args.get("plan_id")
-            parallel = int(args.get("parallel") or 4)
-            if not self.project:
-                return _text("No project root configured for swarm operations.")
-            if not plan_id:
-                plans = swarm.list_swarm_plans(self.project)
-                if not plans:
-                    return _text("No swarm plans found to execute.")
-                plan_id = plans[0]["id"]
-            try:
-                plan = swarm.load_swarm_plan(plan_id, self.project)
-                executed = swarm.execute_swarm_plan(plan, self.project, max_parallel=parallel)
-                summary = {
-                    "plan_id": executed.id,
-                    "status": executed.status,
-                    "tasks": {tid: t.status for tid, t in executed.tasks.items()},
-                }
-                return _text(json.dumps(summary, ensure_ascii=False, indent=2))
-            except Exception as e:
-                return _text(f"Swarm execution failed: {e}", error=True)
-        if name == "harness_swarm_verify":
-            from autoharness import swarm
-            plan_id = args.get("plan_id")
-            raw_json = bool(args.get("raw_json"))
-            if not self.project:
-                return _text("No project root configured for swarm operations.", error=True)
-            if not plan_id:
-                plans = swarm.list_swarm_plans(self.project)
-                if not plans:
-                    return _text("No swarm plans found to verify.", error=True)
-                plan_id = plans[0]["id"]
-            try:
-                plan = swarm.load_swarm_plan(plan_id, self.project)
-                report = swarm.verify_swarm_plan_contracts(plan, self.project)
-                if raw_json:
-                    return _text(json.dumps(report, ensure_ascii=False, indent=2))
-                return _text(swarm.format_swarm_verify_report(report))
-            except Exception as e:
-                return _text(f"Swarm verification failed: {e}", error=True)
-        if name == "harness_swarm_leases":
-            from autoharness import swarm
-            if not self.project:
-                return _text("No project root configured for swarm operations.", error=True)
-            plan_id = args.get("plan_id")
-            mgr = swarm.IntentLeaseManager(self.project)
-            leases = mgr.list_active_leases(plan_id)
-            return _text(json.dumps({"plan_id": plan_id, "active_leases": leases}, ensure_ascii=False, indent=2))
-        if name == "harness_swarm_receipts":
-            from autoharness import swarm
-            if not self.project:
-                return _text("No project root configured for swarm operations.", error=True)
-            plan_id = args.get("plan_id")
-            if not plan_id:
-                plans = swarm.list_swarm_plans(self.project)
-                if not plans:
-                    return _text("No swarm plans found.", error=True)
-                plan_id = plans[0]["id"]
-            try:
-                plan = swarm.load_swarm_plan(plan_id, self.project)
-                results = {}
-                for tid, t in plan.tasks.items():
-                    if t.receipt:
-                        results[tid] = swarm.verify_completion_receipt(t.receipt, self.project, t)
-                return _text(json.dumps({"plan_id": plan.id, "receipts": results}, ensure_ascii=False, indent=2))
-            except Exception as e:
-                return _text(f"Receipt inspection failed: {e}", error=True)
-        if name == "harness_slots":
-            from autoharness import slots, probe
-            action = args.get("action") or "inspect"
-            raw_json = bool(args.get("raw_json"))
-            root = self.project or Path(".")
-            if action == "probe":
-                k = int(args.get("k") or 2)
-                base_slots = slots.inspect_harness_slots(root)
-                probe_res = probe.run_propose_probe_compose(base_slots, task_prompt="Gateway MCP probe execution", k=k)
-                if raw_json:
-                    return _text(json.dumps(probe_res, ensure_ascii=False, indent=2))
-                return _text(probe.format_probe_report(probe_res))
-            if action == "export":
-                data = slots.export_harness_slots(root)
-                return _text(json.dumps(data, ensure_ascii=False, indent=2))
-            if action == "diff":
-                tgt = args.get("target")
-                if not tgt or not Path(tgt).is_file():
-                    return _text(f"Target slots file not found: {tgt}", error=True)
-                try:
-                    head_slots = json.loads(Path(tgt).read_text(encoding="utf-8"))
-                except Exception as e:
-                    return _text(f"Failed to parse target slots file: {e}", error=True)
-                base_slots = slots.inspect_harness_slots(root)
-                d_res = slots.diff_harness_slots(base_slots, head_slots)
-                return _text(json.dumps(d_res, ensure_ascii=False, indent=2))
-            # default: inspect
-            data = slots.inspect_harness_slots(root)
-            if raw_json:
-                return _text(json.dumps(data, ensure_ascii=False, indent=2))
-            return _text(slots.format_slots_report(data))
-        if name == "harness_drive_status":
-            from autoharness import drive
-            if not self.project:
-                return _text("No project root configured for drive.")
-            state = drive.load_drive_state(self.project)
-            queue = drive.get_drive_queue(self.project)
-            summary = {
-                "drive_status": state.get("status", "idle"),
-                "session_id": state.get("session_id"),
-                "open_queue_count": len(queue),
-                "completed_count": len(state.get("completed", [])),
-                "failed_count": len(state.get("failed", [])),
-                "queue": queue[:5],
-            }
-            return _text(json.dumps(summary, indent=2, ensure_ascii=False))
-        if name == "harness_drive_run":
-            from autoharness import drive
-            if not self.project:
-                return _text("No project root configured for drive.")
-            max_tasks = int(args.get("max_tasks") or 3)
-            dry_run = bool(args.get("dry_run"))
-            followup_id = args.get("followup_id")
-            if followup_id is not None:
-                followup_id = int(followup_id)
-            test_cmd = args.get("test_command")
-            res = drive.run_drive_loop(self.project, max_tasks=max_tasks, dry_run=dry_run, followup_id=followup_id, test_command=test_cmd)
-            return _text(json.dumps(res, indent=2, ensure_ascii=False))
-        if name == "harness_update_check":
-            from autoharness import updater
-            repo = args.get("repo") or updater.DEFAULT_REPO
-            res = updater.check_for_updates(repo=repo)
-            return _text(json.dumps(res, indent=2, ensure_ascii=False))
-        if name == "harness_permissions_status":
-            from autoharness import permissions
-            if not self.project:
-                return _text("No project root configured for permissions.")
-            from autoharness.env import Project
-            proj = Project(self.project)
-            res = permissions.check_agent_permissions(proj)
-            return _text(json.dumps(res, indent=2, ensure_ascii=False))
-        if name == "harness_permissions_enable":
-            from autoharness import permissions
-            if not self.project:
-                return _text("No project root configured for permissions.")
-            from autoharness.env import Project
-            proj = Project(self.project)
-            res = permissions.enable_project_permissions(proj)
-            return _text(json.dumps(res, indent=2, ensure_ascii=False))
-        if name == "harness_simulate_action":
-            from autoharness import consequence
-            action_type = args.get("action_type", "command")
-            target_val = args.get("target", "")
-            details = args.get("details", {})
-            raw_json = bool(args.get("raw_json"))
-            sim = consequence.simulate_action(action_type, target_val, details, project_root=self.project)
-            if raw_json:
-                return _text(json.dumps(sim, indent=2, ensure_ascii=False))
-            return _text(consequence.format_consequence_manifest(sim))
-        if name == "harness_compress_output":
-            from autoharness import compression
-            raw_text = args.get("text", "")
-            kind = args.get("kind", "auto")
-            max_lines = args.get("max_lines", 60)
-            save_raw = bool(args.get("save_raw", True))
-            raw_json = bool(args.get("raw_json"))
-            save_dir = str(self.project) if self.project else None
-            res = compression.compress_output(
-                raw_text,
-                kind=kind,
-                max_lines=max_lines,
-                save_raw=save_raw,
-                save_dir=save_dir
-            )
-            if raw_json:
-                return _text(json.dumps(res, indent=2, ensure_ascii=False))
-            return _text(compression.format_compressed_report(res))
-        if name == "harness_sentinel_verify":
-            from autoharness import sentinel
-            if not self.project:
-                return _text("No project root configured for sentinel verification.", error=True)
-            test_cmd = args.get("test_command", "pytest")
-            auto_rollback = bool(args.get("auto_rollback", False))
-            check_shims = bool(args.get("check_shims", True))
-            raw_json = bool(args.get("raw_json", False))
-            res = sentinel.run_sentinel_verification(
-                self.project,
-                test_command=test_cmd,
-                auto_rollback=auto_rollback,
-                check_shims=check_shims
-            )
-            if raw_json:
-                return _text(json.dumps(res, indent=2, ensure_ascii=False))
-            return _text(sentinel.format_sentinel_report(res))
-        if name == "harness_sentinel_snapshot":
-            from autoharness import sentinel
-            if not self.project:
-                return _text("No project root configured for sentinel snapshot.", error=True)
-            label = args.get("label", "checkpoint")
-            snap = sentinel.capture_snapshot(self.project, label=label)
-            return _text(json.dumps(snap, indent=2, ensure_ascii=False))
-        if name == "harness_sentinel_rollback":
-            from autoharness import sentinel
-            if not self.project:
-                return _text("No project root configured for sentinel rollback.", error=True)
-            snap_id = args.get("snapshot_id")
-            res = sentinel.rollback_to_snapshot(self.project, snapshot_id=snap_id)
-            return _text(json.dumps(res, indent=2, ensure_ascii=False))
-        if name == "harness_compact_session":
-            from autoharness import context_pruning
-            steps = args.get("steps")
-            transcript_path = args.get("transcript_path")
-            session_id = args.get("session_id")
-            keep_last = int(args.get("keep_last") or 5)
-            epoch_size = int(args.get("epoch_size") or 10)
-            anchor_steps = int(args.get("anchor_steps", 1))
-            save_disk = bool(args.get("save_disk", True))
-            raw_json = bool(args.get("raw_json", False))
-
-            transcript_source = None
-            if steps is not None:
-                transcript_source = steps
-            elif transcript_path:
-                transcript_source = (self.project / transcript_path) if (self.project and not Path(transcript_path).is_absolute()) else Path(transcript_path)
-            elif self.project:
-                folded_base = self.project / ".autoharness" / "folded"
-                potential = list(folded_base.glob("*.full.jsonl")) if folded_base.is_dir() else []
-                if potential:
-                    transcript_source = potential[0]
-
-            if transcript_source is None:
-                return _text("No transcript path or steps provided for session compaction.", error=True)
-
-            res = context_pruning.compact_session_transcript(
-                transcript_source,
-                project_root=self.project,
-                session_id=session_id,
-                keep_last=keep_last,
-                epoch_size=epoch_size,
-                anchor_steps=anchor_steps,
-                save_disk=save_disk
-            )
-            if raw_json:
-                return _text(json.dumps(res, indent=2, ensure_ascii=False))
-            return _text(context_pruning.format_compaction_report(res))
-        if name == "harness_check_prompt_cache":
-            from autoharness import context_pruning
-            raw_json = bool(args.get("raw_json", False))
-            res = context_pruning.check_prompt_cache_invariants(
-                steps=args.get("steps"),
-                system_prompt=args.get("system_prompt"),
-                tools=args.get("tools"),
-            )
-            if raw_json:
-                return _text(json.dumps(res, indent=2, ensure_ascii=False))
-            lines = [f"## Prompt Cache Invariants Audit: `{res['status'].upper()}`"]
-            lines.append(f"- **Cache Friendly:** `{res['cache_friendly']}`")
-            lines.append(f"- **Total Violations:** {res['total_violations']}")
-            if res["violations"]:
-                lines.append("\n### Detected Invariant Violations:")
-                for v in res["violations"]:
-                    lines.append(f"- **[{v['rule_id']}] ({v['severity']}) {v['issue']}**")
-                    lines.append(f"  - *Fix:* {v['fix']}")
-                    lines.append(f"  - *Evidence:* `{v['evidence']}`")
-            return _text("\n".join(lines))
-        if name == "harness_session_status":
-            from autoharness import context_pruning
-            session_id = args.get("session_id")
-            raw_json = bool(args.get("raw_json", False))
-            if not self.project:
-                return _text("No project root configured for session compaction status.", error=True)
-            res = context_pruning.get_session_compaction_status(
-                self.project,
-                session_id=session_id
-            )
-            if raw_json:
-                return _text(json.dumps(res, indent=2, ensure_ascii=False))
-            lines = [f"## Compaction Status for Session: {res.get('session_id') or 'all'}"]
-            lines.append(f"- **Total Folded Sessions:** {res.get('sessions_count', 0)}")
-            lines.append(f"- **Total Tokens Saved:** ~{res.get('total_tokens_saved', 0):,}")
-            if res.get("session"):
-                s = res["session"]
-                lines.append(f"- **Original Steps:** {s.get('original_steps', 0)}")
-                lines.append(f"- **Compacted Steps:** {s.get('compact_steps', 0)}")
-                lines.append(f"- **Est. Original Tokens:** {s.get('estimated_original_tokens', 0):,}")
-                lines.append(f"- **Est. Compacted Tokens:** {s.get('estimated_compact_tokens', 0):,}")
-                lines.append(f"- **Token Savings:** {s.get('compression_ratio', 0.0):.1f}%")
-                lines.append(f"- **Compact Path:** `{s.get('compact_file')}`")
-            return _text("\n".join(lines))
-        if name == "harness_circuit_status":
-            srv = args.get("server")
-            rst = bool(args.get("reset"))
-            if rst:
-                if srv:
-                    ok = self.circuits.reset(srv)
-                    return _text(f"Circuit breaker for server {srv!r} reset: {ok}")
-                self.circuits.reset_all()
-                return _text("All circuit breakers reset to CLOSED status.")
-            if srv:
-                return _text(json.dumps(self.circuits.get(srv).to_dict(), indent=2))
-            return _text(json.dumps({"circuits": self.circuits.all_states(), "cache": self.cache.stats()}, indent=2))
-        if name == "harness_openspec_status":
-            from autoharness import openspec
-            if not self.project:
-                return _text("No project root configured for OpenSpec status.", error=True)
-            ch_name = args.get("change")
-            raw_json = bool(args.get("raw_json", False))
-            if ch_name:
-                ch = openspec.get_change(self.project, ch_name)
-                if not ch:
-                    return _text(f"OpenSpec change {ch_name!r} not found.", error=True)
-                return _text(json.dumps(ch, indent=2, ensure_ascii=False))
-            ws = openspec.detect_workspace(self.project)
-            if raw_json:
-                return _text(json.dumps(ws, indent=2, ensure_ascii=False))
-            return _text(openspec.format_openspec_status(ws))
-        if name == "harness_openspec_sync":
-            from autoharness import openspec
-            if not self.project:
-                return _text("No project root configured for OpenSpec sync.", error=True)
-            from autoharness.env import Project
-            proj = Project(self.project)
-            res = openspec.sync_tasks_to_followups(proj, args.get("change"))
-            return _text(json.dumps(res, indent=2, ensure_ascii=False))
-        if name == "harness_ontology":
-            from autoharness import ontology
-            if not self.project:
-                return _text("No project root configured for ontology.", error=True)
-            action = str(args.get("action") or "show")
-            if action not in ("show", "status", "init", "add", "query", "check"):
-                return _text(f"Unknown harness_ontology action: {action!r}", error=True)
-            raw_json = bool(args.get("raw_json", False))
-            try:
-                if action == "init":
-                    res = ontology.init_ontology(self.project, overwrite=bool(args.get("overwrite", False)))
-                elif action == "add":
-                    entry = str(args.get("entry") or "").strip()
-                    if not entry:
-                        return _text("`entry` is required for harness_ontology add.", error=True)
-                    res = ontology.add_ontology_entry(
-                        self.project,
-                        section=str(args.get("section") or "Glossary"),
-                        entry=entry,
-                        term=str(args.get("term") or ""),
-                    )
-                elif action == "query":
-                    raw_lim = args.get("limit")
-                    if isinstance(raw_lim, bool):
-                        return _text(f"Invalid limit: {raw_lim!r}", error=True)
-                    lim = 8 if raw_lim is None else int(raw_lim)
-                    res = ontology.query_ontology(
-                        self.project,
-                        query=str(args.get("query") or ""),
-                        limit=lim,
-                    )
-                elif action == "check":
-                    res = ontology.validate_ontology(self.project)
-                else:
-                    res = ontology.load_ontology(self.project)
-            except (HarnessError, TypeError, ValueError, OSError) as exc:
-                return _text(f"harness_ontology error: {exc}", error=True)
-            if raw_json or action in ("init", "add", "check"):
-                return _text(json.dumps(res, indent=2, ensure_ascii=False))
-            return _text(ontology.format_ontology_report(res) if action in ("show", "status") else json.dumps(res, indent=2, ensure_ascii=False))
-        if name == "harness_truth_audit":
-            from autoharness import truth
-            if not self.project:
-                return _text("No project root configured for truth audit.", error=True)
-            action = str(args.get("action") or "audit")
-            if action not in ("audit", "postmortem", "churn", "assumptions"):
-                return _text(f"Unknown harness_truth_audit action: {action!r}", error=True)
-            raw_json = bool(args.get("raw_json", False))
-            try:
-                raw_commits = args.get("max_commits")
-                raw_min = args.get("min_subsequent_tasks")
-                if isinstance(raw_commits, bool) or isinstance(raw_min, bool):
-                    return _text("Invalid boolean value for integer argument.", error=True)
-                max_commits = 50 if raw_commits is None else int(raw_commits)
-                min_sub = 1 if raw_min is None else int(raw_min)
-                if action == "postmortem":
-                    res = truth.run_postmortem(self.project, min_subsequent_tasks=min_sub)
-                elif action == "churn":
-                    res = truth.git_churn_stats(self.project, max_commits=max_commits)
-                elif action == "assumptions":
-                    q = str(args.get("query") or "").strip()
-                    items = truth.relevant_assumptions(self.project, q, limit=20) if q else truth.load_assumptions(self.project.resolve())
-                    res = {"status": "ok", "count": len(items), "items": items}
-                else:
-                    res = truth.analyze_dormant_signals(self.project, max_commits=max_commits)
-            except (HarnessError, TypeError, ValueError, OSError) as exc:
-                return _text(f"harness_truth_audit error: {exc}", error=True)
-            if raw_json or action in ("churn", "assumptions"):
-                return _text(json.dumps(res, indent=2, ensure_ascii=False))
-            return _text(truth.format_truth_report(res))
-        if name == "harness_skills_list":
-            root = self.project or self.start
-            if not root:
-                return _text("No project root configured for skills discovery.", error=True)
-            q = str(args.get("query") or "").strip().lower()
-            items = discover_lazy_skills(root, query=q)
-            return _text(json.dumps({"status": "ok", "count": len(items), "skills": items}, indent=2, ensure_ascii=False))
-        if name == "harness_skill_load":
-            root = self.project or self.start
-            if not root:
-                return _text("No project root configured for skill loading.", error=True)
-            skill_name = str(args.get("name") or "").strip()
-            section = str(args.get("section") or "").strip()
-            res = load_lazy_skill(root, skill_name, section=section)
-            if res.get("status") != "ok":
-                return _text(res.get("error", "skill load failed"), error=True)
-            return _text(json.dumps(res, indent=2, ensure_ascii=False))
-        if name == "harness_elicit":
-            msg_text = str(args.get("message") or "").strip()
-            if not msg_text:
-                return _text("`message` is required for harness_elicit.", error=True)
-            schema = args.get("requestedSchema")
-            if schema is not None and not isinstance(schema, dict):
-                return _text("`requestedSchema` must be a JSON object.", error=True)
-            raw_to = args.get("timeout")
-            timeout_s = 30.0 if raw_to is None else float(raw_to)
-            res = self.elicit(msg_text, schema or {"type": "object", "properties": {}}, timeout=timeout_s)
-            return _text(json.dumps(res, indent=2, ensure_ascii=False), error=(res.get("status") == "error"))
+        try:
+            args = self._validate_file_arguments(str(name), args)
+        except (ValueError, OSError, RuntimeError) as exc:
+            return _text(str(exc), error=True)
+        handler = self._HANDLERS.get(name)
+        if handler is not None:
+            return getattr(self, handler)(args)
         target = self.native_map().get(name)
         if target is None:
             return _text(f"unknown tool {name!r}; call harness_tools to see what is available", True)
         return self._forward(target[0], target[1], args)
+
+
+    def _handle_tools(self, args: dict) -> dict:
+        return _text(json.dumps(self._describe(args.get("server")), ensure_ascii=False, indent=2))
+
+    def _handle_call(self, args: dict) -> dict:
+        return self._forward(args.get("server"), args.get("tool"), args.get("arguments") or {})
+
+    def _handle_search(self, args: dict) -> dict:
+        from autoharness import codegen
+        query = args.get("query")
+        with self._lock:
+            current_tools = {s: list(ts) for s, ts in self.tools.items()}
+        return _text(codegen.search_definitions(query, current_tools))
+
+    def _handle_execute(self, args: dict) -> dict:
+        from autoharness import sandbox
+        code = args.get("code") or ""
+        timeout = float(args.get("timeout") or 30.0)
+        res = sandbox.execute(code, forward_fn=self._forward, timeout=timeout)
+        if res.get("isError"):
+            return _text(res.get("error", "Code Mode execution failed"), error=True)
+        output = res.get("result")
+        text_repr = json.dumps(output, ensure_ascii=False, indent=2) if isinstance(output, (dict, list)) else str(output if output is not None else "undefined")
+        if res.get("logs"):
+            logs_repr = "\n".join(res["logs"])
+            text_repr = f"--- Logs ---\n{logs_repr}\n--- Result ---\n{text_repr}"
+        return _text(text_repr)
+
+    def _handle_history_search(self, args: dict) -> dict:
+        from autoharness.context_pruning import search_task_history
+        query = args.get("query") or ""
+        kind = args.get("kind") or "all"
+        max_matches = int(args.get("max_matches") or 5)
+        task_dir = None
+        if self.project:
+            tasks_dir = self.project / ".autoharness" / "tasks"
+            if tasks_dir.is_dir():
+                task_dirs = sorted([d for d in tasks_dir.iterdir() if d.is_dir()])
+                if task_dirs:
+                    task_dir = task_dirs[-1]
+        if not task_dir:
+            return _text("No active task history found on disk.")
+        matches = search_task_history(task_dir, query=query, kind=kind, max_matches=max_matches)
+        if not matches:
+            return _text(f"No matches found for query {query!r} in {kind} logs.")
+        snippets = []
+        for m in matches:
+            snippets.append(f"[{m['category']}] {m['source']} (line {m['line']}):\n{m['snippet']}")
+        return _text("\n\n".join(snippets))
+
+    def _handle_memory_search(self, args: dict) -> dict:
+        from autoharness import memory, vector
+        query = args.get("query") or ""
+        kind = args.get("kind")
+        mode = args.get("mode") or "hybrid"
+        limit = int(args.get("limit") or 5)
+        if not self.project:
+            return _text("No project root configured for memory search.")
+        con = memory.get_memory_db(self.project)
+        try:
+            if mode == "vector":
+                results = vector.search_vectors(con, query, kind=kind, limit=limit)
+            elif mode == "fts":
+                results = memory.search_memory(con, query, kind=kind, limit=limit)
+            else:  # hybrid
+                results = vector.hybrid_search(con, query, kind=kind, limit=limit)
+        finally:
+            con.close()
+        if not results:
+            return _text(f"No memory entries found for query {query!r} in mode {mode!r}.")
+        formatted = []
+        for r in results:
+            score_str = f"RRF: {r.get('rrf_score')}" if "rrf_score" in r else (f"Vector: {r.get('vector_score')}" if "vector_score" in r else f"BM25: {r.get('score')}")
+            formatted.append(f"[{r['kind'].upper()}] {r['title']} (source: {r['source']}, {score_str}):\n{r['content']}")
+        return _text("\n\n---\n\n".join(formatted))
+
+    def _handle_memory_reconcile(self, args: dict) -> dict:
+        from autoharness import memory
+        if not self.project:
+            return _text("No project root configured for memory reconciliation.")
+        prune = bool(args.get("prune_orphans", False))
+        kind = args.get("kind")
+        raw_json = bool(args.get("raw_json", False))
+        res = memory.reconcile_memory_drift(self.project, prune_orphans=prune, kind=kind)
+        if raw_json:
+            return _text(json.dumps(res, indent=2, ensure_ascii=False))
+        report = memory.format_memory_reconcile_report(res)
+        return _text(report)
+
+    def _handle_codemap(self, args: dict) -> dict:
+        from autoharness import codemap
+        rel_path = args.get("path") or "."
+        query = args.get("query")
+        raw_json = bool(args.get("raw_json"))
+        check_policy = bool(args.get("policy"))
+        check_shims = bool(args.get("check_shims"))
+        check_arch = bool(args.get("arch"))
+        impact_sym = args.get("impact")
+        callers_sym = args.get("callers")
+        root = Path(rel_path)
+        if check_shims:
+            shims = codemap.detect_anti_shims(root) if root.is_file() else codemap.scan_ast_policies(root, include_anti_shims=True)
+            shims_only = [v for v in shims if v.get("rule") in ("EMPTY_STUB_BODY", "TRIVIAL_RETURN_STUB", "NOT_IMPLEMENTED_STUB", "TRIVIAL_ASSERTION_CHEAT")]
+            if raw_json:
+                return _text(json.dumps({"total_shims": len(shims_only), "shims": shims_only}, ensure_ascii=False, indent=2))
+            return _text(codemap.format_anti_shim_report(shims_only))
+        if check_policy:
+            violations = codemap.scan_ast_policies(root)
+            return _text(json.dumps({"total_violations": len(violations), "violations": violations}, ensure_ascii=False, indent=2))
+        cmap = codemap.generate_codemap(root)
+        if check_arch:
+            dep_graph = codemap.build_dependency_graph(cmap)
+            cycles = codemap.detect_architecture_cycles(dep_graph)
+            violations = codemap.detect_boundary_violations(dep_graph)
+            arch_data = {
+                "modules_count": len(dep_graph["modules"]),
+                "edges_count": len(dep_graph["edges"]),
+                "cycles": cycles,
+                "violations": violations,
+                "dep_graph": dep_graph,
+            }
+            if raw_json:
+                return _text(json.dumps(arch_data, ensure_ascii=False, indent=2))
+            return _text(codemap.format_architecture_report(arch_data))
+        if impact_sym:
+            call_graph = codemap.build_call_graph(cmap)
+            impact_data = codemap.analyze_impact(call_graph, impact_sym)
+            if raw_json:
+                return _text(json.dumps(impact_data, ensure_ascii=False, indent=2))
+            return _text(codemap.format_impact_report(impact_data))
+        if callers_sym:
+            call_graph = codemap.build_call_graph(cmap)
+            callers = codemap.find_callers(call_graph, callers_sym)
+            return _text(json.dumps({"symbol": callers_sym, "callers_count": len(callers), "callers": callers}, ensure_ascii=False, indent=2))
+        if query:
+            matches = codemap.search_codemap(cmap, query)
+            if not matches:
+                return _text(f"No symbols found matching {query!r}.")
+            return _text(json.dumps(matches, ensure_ascii=False, indent=2))
+        if raw_json:
+            return _text(json.dumps(cmap, ensure_ascii=False, indent=2))
+        return _text(codemap.format_codemap_tree(cmap))
+
+    def _handle_swarm_status(self, args: dict) -> dict:
+        name = "harness_swarm_status"
+        from autoharness import swarm
+        plan_id = args.get("plan_id")
+        if not self.project:
+            return _text("No project root configured for swarm operations.")
+        if not plan_id:
+            plans = swarm.list_swarm_plans(self.project)
+            if not plans:
+                return _text("No swarm plans found in .autoharness/swarm/.")
+            plan_id = plans[0]["id"]
+        try:
+            plan_id = self._validate_file_arguments(name, {"plan_id": plan_id})["plan_id"]
+            plan = swarm.load_swarm_plan(plan_id, self.project)
+            return _text(json.dumps(plan.to_dict(), ensure_ascii=False, indent=2))
+        except Exception as e:
+            return _text(f"Error loading swarm plan: {e}", error=True)
+
+    def _handle_swarm_run(self, args: dict) -> dict:
+        name = "harness_swarm_run"
+        from autoharness import swarm
+        plan_id = args.get("plan_id")
+        parallel = int(args.get("parallel") or 4)
+        if not self.project:
+            return _text("No project root configured for swarm operations.")
+        if not plan_id:
+            plans = swarm.list_swarm_plans(self.project)
+            if not plans:
+                return _text("No swarm plans found to execute.")
+            plan_id = plans[0]["id"]
+        try:
+            plan_id = self._validate_file_arguments(name, {"plan_id": plan_id})["plan_id"]
+            plan = swarm.load_swarm_plan(plan_id, self.project)
+            executed = swarm.execute_swarm_plan(plan, self.project, max_parallel=parallel)
+            summary = {
+                "plan_id": executed.id,
+                "status": executed.status,
+                "tasks": {tid: t.status for tid, t in executed.tasks.items()},
+            }
+            return _text(json.dumps(summary, ensure_ascii=False, indent=2))
+        except Exception as e:
+            return _text(f"Swarm execution failed: {e}", error=True)
+
+    def _handle_swarm_verify(self, args: dict) -> dict:
+        name = "harness_swarm_verify"
+        from autoharness import swarm
+        plan_id = args.get("plan_id")
+        raw_json = bool(args.get("raw_json"))
+        if not self.project:
+            return _text("No project root configured for swarm operations.", error=True)
+        if not plan_id:
+            plans = swarm.list_swarm_plans(self.project)
+            if not plans:
+                return _text("No swarm plans found to verify.", error=True)
+            plan_id = plans[0]["id"]
+        try:
+            plan_id = self._validate_file_arguments(name, {"plan_id": plan_id})["plan_id"]
+            plan = swarm.load_swarm_plan(plan_id, self.project)
+            report = swarm.verify_swarm_plan_contracts(plan, self.project)
+            if raw_json:
+                return _text(json.dumps(report, ensure_ascii=False, indent=2))
+            return _text(swarm.format_swarm_verify_report(report))
+        except Exception as e:
+            return _text(f"Swarm verification failed: {e}", error=True)
+
+    def _handle_swarm_leases(self, args: dict) -> dict:
+        from autoharness import swarm
+        if not self.project:
+            return _text("No project root configured for swarm operations.", error=True)
+        plan_id = args.get("plan_id")
+        mgr = swarm.IntentLeaseManager(self.project)
+        leases = mgr.list_active_leases(plan_id)
+        return _text(json.dumps({"plan_id": plan_id, "active_leases": leases}, ensure_ascii=False, indent=2))
+
+    def _handle_swarm_receipts(self, args: dict) -> dict:
+        name = "harness_swarm_receipts"
+        from autoharness import swarm
+        if not self.project:
+            return _text("No project root configured for swarm operations.", error=True)
+        plan_id = args.get("plan_id")
+        if not plan_id:
+            plans = swarm.list_swarm_plans(self.project)
+            if not plans:
+                return _text("No swarm plans found.", error=True)
+            plan_id = plans[0]["id"]
+        try:
+            plan_id = self._validate_file_arguments(name, {"plan_id": plan_id})["plan_id"]
+            plan = swarm.load_swarm_plan(plan_id, self.project)
+            results = {}
+            for tid, t in plan.tasks.items():
+                if t.receipt:
+                    results[tid] = swarm.verify_completion_receipt(t.receipt, self.project, t)
+            return _text(json.dumps({"plan_id": plan.id, "receipts": results}, ensure_ascii=False, indent=2))
+        except Exception as e:
+            return _text(f"Receipt inspection failed: {e}", error=True)
+
+    def _handle_slots(self, args: dict) -> dict:
+        from autoharness import slots, probe
+        action = args.get("action") or "inspect"
+        raw_json = bool(args.get("raw_json"))
+        root = self.project or Path(".")
+        if action == "probe":
+            k = int(args.get("k") or 2)
+            base_slots = slots.inspect_harness_slots(root)
+            probe_res = probe.run_propose_probe_compose(base_slots, task_prompt="Gateway MCP probe execution", k=k)
+            if raw_json:
+                return _text(json.dumps(probe_res, ensure_ascii=False, indent=2))
+            return _text(probe.format_probe_report(probe_res))
+        if action == "export":
+            data = slots.export_harness_slots(root)
+            return _text(json.dumps(data, ensure_ascii=False, indent=2))
+        if action == "diff":
+            tgt = args.get("target")
+            if not tgt or not Path(tgt).is_file():
+                return _text(f"Target slots file not found: {tgt}", error=True)
+            try:
+                head_slots = json.loads(Path(tgt).read_text(encoding="utf-8"))
+            except Exception as e:
+                return _text(f"Failed to parse target slots file: {e}", error=True)
+            base_slots = slots.inspect_harness_slots(root)
+            d_res = slots.diff_harness_slots(base_slots, head_slots)
+            return _text(json.dumps(d_res, ensure_ascii=False, indent=2))
+        # default: inspect
+        data = slots.inspect_harness_slots(root)
+        if raw_json:
+            return _text(json.dumps(data, ensure_ascii=False, indent=2))
+        return _text(slots.format_slots_report(data))
+
+    def _handle_drive_status(self, args: dict) -> dict:
+        from autoharness import drive
+        if not self.project:
+            return _text("No project root configured for drive.")
+        state = drive.load_drive_state(self.project)
+        queue = drive.get_drive_queue(self.project)
+        summary = {
+            "drive_status": state.get("status", "idle"),
+            "session_id": state.get("session_id"),
+            "open_queue_count": len(queue),
+            "completed_count": len(state.get("completed", [])),
+            "failed_count": len(state.get("failed", [])),
+            "queue": queue[:5],
+        }
+        return _text(json.dumps(summary, indent=2, ensure_ascii=False))
+
+    def _handle_drive_run(self, args: dict) -> dict:
+        from autoharness import drive
+        if not self.project:
+            return _text("No project root configured for drive.")
+        max_tasks = int(args.get("max_tasks") or 3)
+        dry_run = bool(args.get("dry_run"))
+        followup_id = args.get("followup_id")
+        if followup_id is not None:
+            followup_id = int(followup_id)
+        test_cmd = args.get("test_command")
+        res = drive.run_drive_loop(self.project, max_tasks=max_tasks, dry_run=dry_run, followup_id=followup_id, test_command=test_cmd)
+        return _text(json.dumps(res, indent=2, ensure_ascii=False))
+
+    def _handle_update_check(self, args: dict) -> dict:
+        from autoharness import updater
+        repo = args.get("repo") or updater.DEFAULT_REPO
+        res = updater.check_for_updates(repo=repo)
+        return _text(json.dumps(res, indent=2, ensure_ascii=False))
+
+    def _handle_permissions_status(self, args: dict) -> dict:
+        from autoharness import permissions
+        if not self.project:
+            return _text("No project root configured for permissions.")
+        from autoharness.env import Project
+        proj = Project(self.project)
+        res = permissions.check_agent_permissions(proj)
+        return _text(json.dumps(res, indent=2, ensure_ascii=False))
+
+    def _handle_permissions_enable(self, args: dict) -> dict:
+        from autoharness import permissions
+        if not self.project:
+            return _text("No project root configured for permissions.")
+        from autoharness.env import Project
+        proj = Project(self.project)
+        res = permissions.enable_project_permissions(proj)
+        return _text(json.dumps(res, indent=2, ensure_ascii=False))
+
+    def _handle_simulate_action(self, args: dict) -> dict:
+        from autoharness import consequence
+        action_type = args.get("action_type", "command")
+        target_val = args.get("target", "")
+        details = args.get("details", {})
+        raw_json = bool(args.get("raw_json"))
+        sim = consequence.simulate_action(action_type, target_val, details, project_root=self.project)
+        if raw_json:
+            return _text(json.dumps(sim, indent=2, ensure_ascii=False))
+        return _text(consequence.format_consequence_manifest(sim))
+
+    def _handle_compress_output(self, args: dict) -> dict:
+        from autoharness import compression
+        raw_text = args.get("text", "")
+        kind = args.get("kind", "auto")
+        max_lines = args.get("max_lines", 60)
+        save_raw = bool(args.get("save_raw", True))
+        raw_json = bool(args.get("raw_json"))
+        save_dir = str(self.project) if self.project else None
+        res = compression.compress_output(
+            raw_text,
+            kind=kind,
+            max_lines=max_lines,
+            save_raw=save_raw,
+            save_dir=save_dir
+        )
+        if raw_json:
+            return _text(json.dumps(res, indent=2, ensure_ascii=False))
+        return _text(compression.format_compressed_report(res))
+
+    def _handle_sentinel_verify(self, args: dict) -> dict:
+        from autoharness import sentinel
+        if not self.project:
+            return _text("No project root configured for sentinel verification.", error=True)
+        test_cmd = args.get("test_command", "pytest")
+        auto_rollback = bool(args.get("auto_rollback", False))
+        check_shims = bool(args.get("check_shims", True))
+        raw_json = bool(args.get("raw_json", False))
+        res = sentinel.run_sentinel_verification(
+            self.project,
+            test_command=test_cmd,
+            auto_rollback=auto_rollback,
+            check_shims=check_shims
+        )
+        if raw_json:
+            return _text(json.dumps(res, indent=2, ensure_ascii=False))
+        return _text(sentinel.format_sentinel_report(res))
+
+    def _handle_sentinel_snapshot(self, args: dict) -> dict:
+        from autoharness import sentinel
+        if not self.project:
+            return _text("No project root configured for sentinel snapshot.", error=True)
+        label = args.get("label", "checkpoint")
+        snap = sentinel.capture_snapshot(self.project, label=label)
+        return _text(json.dumps(snap, indent=2, ensure_ascii=False))
+
+    def _handle_sentinel_rollback(self, args: dict) -> dict:
+        from autoharness import sentinel
+        if not self.project:
+            return _text("No project root configured for sentinel rollback.", error=True)
+        snap_id = args.get("snapshot_id")
+        res = sentinel.rollback_to_snapshot(self.project, snapshot_id=snap_id)
+        return _text(json.dumps(res, indent=2, ensure_ascii=False))
+
+    def _handle_compact_session(self, args: dict) -> dict:
+        from autoharness import context_pruning
+        steps = args.get("steps")
+        transcript_path = args.get("transcript_path")
+        session_id = args.get("session_id")
+        keep_last = int(args.get("keep_last") or 5)
+        epoch_size = int(args.get("epoch_size") or 10)
+        anchor_steps = int(args.get("anchor_steps", 1))
+        save_disk = bool(args.get("save_disk", True))
+        raw_json = bool(args.get("raw_json", False))
+
+        transcript_source = None
+        if steps is not None:
+            transcript_source = steps
+        elif transcript_path:
+            transcript_source = (self.project / transcript_path) if (self.project and not Path(transcript_path).is_absolute()) else Path(transcript_path)
+        elif self.project:
+            folded_base = self.project / ".autoharness" / "folded"
+            potential = list(folded_base.glob("*.full.jsonl")) if folded_base.is_dir() else []
+            if potential:
+                transcript_source = potential[0]
+
+        if transcript_source is None:
+            return _text("No transcript path or steps provided for session compaction.", error=True)
+
+        res = context_pruning.compact_session_transcript(
+            transcript_source,
+            project_root=self.project,
+            session_id=session_id,
+            keep_last=keep_last,
+            epoch_size=epoch_size,
+            anchor_steps=anchor_steps,
+            save_disk=save_disk
+        )
+        if raw_json:
+            return _text(json.dumps(res, indent=2, ensure_ascii=False))
+        return _text(context_pruning.format_compaction_report(res))
+
+    def _handle_check_prompt_cache(self, args: dict) -> dict:
+        from autoharness import context_pruning
+        raw_json = bool(args.get("raw_json", False))
+        res = context_pruning.check_prompt_cache_invariants(
+            steps=args.get("steps"),
+            system_prompt=args.get("system_prompt"),
+            tools=args.get("tools"),
+        )
+        if raw_json:
+            return _text(json.dumps(res, indent=2, ensure_ascii=False))
+        lines = [f"## Prompt Cache Invariants Audit: `{res['status'].upper()}`"]
+        lines.append(f"- **Cache Friendly:** `{res['cache_friendly']}`")
+        lines.append(f"- **Total Violations:** {res['total_violations']}")
+        if res["violations"]:
+            lines.append("\n### Detected Invariant Violations:")
+            for v in res["violations"]:
+                lines.append(f"- **[{v['rule_id']}] ({v['severity']}) {v['issue']}**")
+                lines.append(f"  - *Fix:* {v['fix']}")
+                lines.append(f"  - *Evidence:* `{v['evidence']}`")
+        return _text("\n".join(lines))
+
+    def _handle_session_status(self, args: dict) -> dict:
+        from autoharness import context_pruning
+        session_id = args.get("session_id")
+        raw_json = bool(args.get("raw_json", False))
+        if not self.project:
+            return _text("No project root configured for session compaction status.", error=True)
+        res = context_pruning.get_session_compaction_status(
+            self.project,
+            session_id=session_id
+        )
+        if raw_json:
+            return _text(json.dumps(res, indent=2, ensure_ascii=False))
+        lines = [f"## Compaction Status for Session: {res.get('session_id') or 'all'}"]
+        lines.append(f"- **Total Folded Sessions:** {res.get('sessions_count', 0)}")
+        lines.append(f"- **Total Tokens Saved:** ~{res.get('total_tokens_saved', 0):,}")
+        if res.get("session"):
+            s = res["session"]
+            lines.append(f"- **Original Steps:** {s.get('original_steps', 0)}")
+            lines.append(f"- **Compacted Steps:** {s.get('compact_steps', 0)}")
+            lines.append(f"- **Est. Original Tokens:** {s.get('estimated_original_tokens', 0):,}")
+            lines.append(f"- **Est. Compacted Tokens:** {s.get('estimated_compact_tokens', 0):,}")
+            lines.append(f"- **Token Savings:** {s.get('compression_ratio', 0.0):.1f}%")
+            lines.append(f"- **Compact Path:** `{s.get('compact_file')}`")
+        return _text("\n".join(lines))
+
+    def _handle_circuit_status(self, args: dict) -> dict:
+        srv = args.get("server")
+        rst = bool(args.get("reset"))
+        if rst:
+            if srv:
+                ok = self.circuits.reset(srv)
+                return _text(f"Circuit breaker for server {srv!r} reset: {ok}")
+            self.circuits.reset_all()
+            return _text("All circuit breakers reset to CLOSED status.")
+        if srv:
+            return _text(json.dumps(self.circuits.get(srv).to_dict(), indent=2))
+        return _text(json.dumps({"circuits": self.circuits.all_states(), "cache": self.cache.stats()}, indent=2))
+
+    def _handle_openspec_status(self, args: dict) -> dict:
+        from autoharness import openspec
+        if not self.project:
+            return _text("No project root configured for OpenSpec status.", error=True)
+        ch_name = args.get("change")
+        raw_json = bool(args.get("raw_json", False))
+        if ch_name:
+            ch = openspec.get_change(self.project, ch_name)
+            if not ch:
+                return _text(f"OpenSpec change {ch_name!r} not found.", error=True)
+            return _text(json.dumps(ch, indent=2, ensure_ascii=False))
+        ws = openspec.detect_workspace(self.project)
+        if raw_json:
+            return _text(json.dumps(ws, indent=2, ensure_ascii=False))
+        return _text(openspec.format_openspec_status(ws))
+
+    def _handle_openspec_sync(self, args: dict) -> dict:
+        from autoharness import openspec
+        if not self.project:
+            return _text("No project root configured for OpenSpec sync.", error=True)
+        from autoharness.env import Project
+        proj = Project(self.project)
+        res = openspec.sync_tasks_to_followups(proj, args.get("change"))
+        return _text(json.dumps(res, indent=2, ensure_ascii=False))
+
+    def _handle_ontology(self, args: dict) -> dict:
+        from autoharness import ontology
+        if not self.project:
+            return _text("No project root configured for ontology.", error=True)
+        action = str(args.get("action") or "show")
+        if action not in ("show", "status", "init", "add", "query", "check"):
+            return _text(f"Unknown harness_ontology action: {action!r}", error=True)
+        raw_json = bool(args.get("raw_json", False))
+        try:
+            if action == "init":
+                res = ontology.init_ontology(self.project, overwrite=bool(args.get("overwrite", False)))
+            elif action == "add":
+                entry = str(args.get("entry") or "").strip()
+                if not entry:
+                    return _text("`entry` is required for harness_ontology add.", error=True)
+                res = ontology.add_ontology_entry(
+                    self.project,
+                    section=str(args.get("section") or "Glossary"),
+                    entry=entry,
+                    term=str(args.get("term") or ""),
+                )
+            elif action == "query":
+                raw_lim = args.get("limit")
+                if isinstance(raw_lim, bool):
+                    return _text(f"Invalid limit: {raw_lim!r}", error=True)
+                lim = 8 if raw_lim is None else int(raw_lim)
+                res = ontology.query_ontology(
+                    self.project,
+                    query=str(args.get("query") or ""),
+                    limit=lim,
+                )
+            elif action == "check":
+                res = ontology.validate_ontology(self.project)
+            else:
+                res = ontology.load_ontology(self.project)
+        except (HarnessError, TypeError, ValueError, OSError) as exc:
+            return _text(f"harness_ontology error: {exc}", error=True)
+        if raw_json or action in ("init", "add", "check"):
+            return _text(json.dumps(res, indent=2, ensure_ascii=False))
+        return _text(ontology.format_ontology_report(res) if action in ("show", "status") else json.dumps(res, indent=2, ensure_ascii=False))
+
+    def _handle_truth_audit(self, args: dict) -> dict:
+        from autoharness import truth
+        if not self.project:
+            return _text("No project root configured for truth audit.", error=True)
+        action = str(args.get("action") or "audit")
+        if action not in ("audit", "postmortem", "churn", "assumptions"):
+            return _text(f"Unknown harness_truth_audit action: {action!r}", error=True)
+        raw_json = bool(args.get("raw_json", False))
+        try:
+            raw_commits = args.get("max_commits")
+            raw_min = args.get("min_subsequent_tasks")
+            if isinstance(raw_commits, bool) or isinstance(raw_min, bool):
+                return _text("Invalid boolean value for integer argument.", error=True)
+            max_commits = 50 if raw_commits is None else int(raw_commits)
+            min_sub = 1 if raw_min is None else int(raw_min)
+            if action == "postmortem":
+                res = truth.run_postmortem(self.project, min_subsequent_tasks=min_sub)
+            elif action == "churn":
+                res = truth.git_churn_stats(self.project, max_commits=max_commits)
+            elif action == "assumptions":
+                q = str(args.get("query") or "").strip()
+                items = truth.relevant_assumptions(self.project, q, limit=20) if q else truth.load_assumptions(self.project.resolve())
+                res = {"status": "ok", "count": len(items), "items": items}
+            else:
+                res = truth.analyze_dormant_signals(self.project, max_commits=max_commits)
+        except (HarnessError, TypeError, ValueError, OSError) as exc:
+            return _text(f"harness_truth_audit error: {exc}", error=True)
+        if raw_json or action in ("churn", "assumptions"):
+            return _text(json.dumps(res, indent=2, ensure_ascii=False))
+        return _text(truth.format_truth_report(res))
+
+    def _handle_skills_list(self, args: dict) -> dict:
+        root = self.project or self.start
+        if not root:
+            return _text("No project root configured for skills discovery.", error=True)
+        q = str(args.get("query") or "").strip().lower()
+        items = discover_lazy_skills(root, query=q)
+        return _text(json.dumps({"status": "ok", "count": len(items), "skills": items}, indent=2, ensure_ascii=False))
+
+    def _handle_skill_load(self, args: dict) -> dict:
+        root = self.project or self.start
+        if not root:
+            return _text("No project root configured for skill loading.", error=True)
+        skill_name = str(args.get("name") or "").strip()
+        section = str(args.get("section") or "").strip()
+        res = load_lazy_skill(root, skill_name, section=section)
+        if res.get("status") != "ok":
+            return _text(res.get("error", "skill load failed"), error=True)
+        return _text(json.dumps(res, indent=2, ensure_ascii=False))
+
+    def _handle_elicit(self, args: dict) -> dict:
+        msg_text = str(args.get("message") or "").strip()
+        if not msg_text:
+            return _text("`message` is required for harness_elicit.", error=True)
+        schema = args.get("requestedSchema")
+        if schema is not None and not isinstance(schema, dict):
+            return _text("`requestedSchema` must be a JSON object.", error=True)
+        raw_to = args.get("timeout")
+        timeout_s = 30.0 if raw_to is None else float(raw_to)
+        res = self.elicit(msg_text, schema or {"type": "object", "properties": {}}, timeout=timeout_s)
+        return _text(json.dumps(res, indent=2, ensure_ascii=False), error=(res.get("status") == "error"))
 
     def elicit(self, message: str, requested_schema: dict | None = None, timeout: float = 30.0) -> dict:
         """Send an MCP elicitation/create request to the client and await its response."""

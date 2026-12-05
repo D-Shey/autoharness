@@ -484,6 +484,7 @@ def cmd_simulate(args, project, catalog) -> int:
 
 
 def cmd_skim(args, project, catalog) -> int:
+    import math
     import subprocess
     from autoharness import compression
     target = getattr(args, "target", "") or ""
@@ -495,13 +496,19 @@ def cmd_skim(args, project, catalog) -> int:
     content = ""
     exit_code = 0
     target_path = Path(target)
-    if target_path.is_file():
+    if not target_path.is_absolute() and project:
+        target_path = project.root / target_path
+    if not getattr(args, "execute_command", False):
         try:
             content = target_path.read_text(encoding="utf-8", errors="replace")
         except OSError as e:
             out({"status": "error", "error": f"Failed to read file {target}: {e}"})
             return 1
     else:
+        timeout = getattr(args, "timeout", 30.0)
+        if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            out({"status": "error", "error": "timeout must be a positive finite number"})
+            return 1
         try:
             proc = subprocess.run(
                 target,
@@ -510,7 +517,8 @@ def cmd_skim(args, project, catalog) -> int:
                 capture_output=True,
                 text=True,
                 errors="replace",
-                check=False
+                check=False,
+                timeout=timeout,
             )
             content = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
             exit_code = proc.returncode
@@ -542,6 +550,17 @@ def cmd_sentinel(args, project, catalog) -> int:
     action = getattr(args, "action", "status") or "status"
     raw_json = getattr(args, "json", False)
 
+    if action in {"red", "green", "tdd-status"}:
+        command = getattr(args, "test_command", None)
+        if action == "red":
+            res = sentinel.record_tdd_red_phase(project.root, test_command=command or "pytest")
+        elif action == "green":
+            res = sentinel.verify_tdd_green_phase(project.root, test_command=command)
+        else:
+            res = sentinel.get_tdd_status(project.root)
+        out(res)
+        return 0 if action == "tdd-status" or res.get("status") == "ok" else 1
+
     if action == "snapshot":
         label = getattr(args, "label", "") or "checkpoint"
         snap = sentinel.capture_snapshot(project.root, label=label)
@@ -558,7 +577,7 @@ def cmd_sentinel(args, project, catalog) -> int:
             out(res)
         else:
             print(f"Rollback complete: {len(res.get('restored_files', []))} tracked restored, {len(res.get('removed_files', []))} untracked removed.")
-        return 0
+        return 0 if res.get("status") == "ok" else 1
 
     if action == "run":
         pre_flight = getattr(args, "pre_flight", False)
@@ -806,11 +825,11 @@ def cmd_probe(args, project, catalog) -> int:
     probe_res = probe.run_propose_probe_compose(base_slots, task_prompt=task_prompt, k=k)
 
     if getattr(args, "json", False):
-        out({"status": "ok", "probe": probe_res})
+        out({"status": probe_res.get("status", "ok"), "probe": probe_res})
     else:
         report = probe.format_probe_report(probe_res)
         print(report)
-    return 0
+    return 1 if probe_res.get("status") == "unavailable" else 0
 
 
 def cmd_openspec(args, project, catalog):

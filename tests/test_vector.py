@@ -1,4 +1,4 @@
-"""Unit tests for LEANN-style selective recomputation vector index and hybrid RRF search."""
+"""Unit tests for n-gram feature hashing index and hybrid RRF search."""
 import json
 import math
 import pytest
@@ -26,7 +26,7 @@ def test_vector_embedding_properties():
 
     # 4. Pack and unpack binary compactness
     packed = vector.pack_vector(vec1)
-    assert len(packed) == vector.VECTOR_DIM * 4  # 1024 bytes (97% storage savings)
+    assert len(packed) == vector.VECTOR_DIM * 4  # 1024 bytes per 256-dimensional float32 vector
     unpacked = vector.unpack_vector(packed)
     assert len(unpacked) == vector.VECTOR_DIM
     assert abs(unpacked[0] - vec1[0]) < 1e-5

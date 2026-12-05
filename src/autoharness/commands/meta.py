@@ -94,7 +94,8 @@ def cmd_journal(args, project, catalog):
 
 def cmd_lesson(args, project, catalog):
     if args.action == "list":
-        out({"status": "ok", "insights": lessons.insights()})
+        out({"status": "ok", "insights": lessons.insights(),
+             "skill_roi": lessons.skill_roi_recommendations(project.root)})
         return 0
     if args.action == "fold":
         if not (args.value or "").lstrip("#").isdigit() or not args.skill:

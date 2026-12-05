@@ -139,10 +139,12 @@ def test_swarm_cli_lifecycle(tmp_path: Path, monkeypatch, capsys):
 
     # 4. autoharness swarm run
     code = cli.main(["--project", str(project_dir), "swarm", "run", plan_id])
-    assert code == 0
+    assert code == 1
     out4 = capsys.readouterr().out
     data4 = json.loads(out4)
-    assert data4["plan_status"] == "completed"
+    assert data4["plan_status"] == "failed"
+    assert data4["tasks"]["t1_research"]["status"] == "failed"
+    assert data4["tasks"]["t4_verify"]["status"] == "blocked"
 
     # 5. autoharness swarm leases
     code = cli.main(["--project", str(project_dir), "swarm", "leases", plan_id])
@@ -164,7 +166,7 @@ def test_gateway_swarm_tools(tmp_path: Path):
     project_dir.mkdir()
     (project_dir / ".autoharness").mkdir()
 
-    # Pre-create a successful swarm plan
+    # A sample plan contains prompts requiring an explicitly configured executor.
     sample = swarm.create_sample_swarm_plan("Gateway Swarm Test")
     swarm.save_swarm_plan(sample, project_dir)
 
@@ -186,7 +188,8 @@ def test_gateway_swarm_tools(tmp_path: Path):
     res_run = gw._call({"name": "harness_swarm_run", "arguments": {"plan_id": sample.id, "parallel": 2}})
     assert not res_run.get("isError")
     run_dict = json.loads(res_run["content"][0]["text"])
-    assert run_dict["status"] == "completed"
+    assert run_dict["status"] == "failed"
+    assert run_dict["tasks"]["t4_verify"] == "blocked"
 
     # Test tools/list includes new leases and receipts tools
     tool_names_after = [t["name"] for t in gw._tool_list()]

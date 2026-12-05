@@ -1,9 +1,9 @@
 from pathlib import Path
 
+from autoharness import codemap
 from autoharness.consequence import (
     ReversibilityTier,
     analyze_command_structure,
-    compute_ast_blast_radius,
     scan_agent_threat_signatures,
 )
 from autoharness.swarm import validate_boundary_contracts
@@ -18,7 +18,7 @@ def test_threat_defence_signatures_block_exfil_and_reverse_shells():
     assert res["risk_score"] >= 95
 
 
-def test_ast_blast_radius_tracks_from_pkg_import_mod(tmp_path: Path):
+def test_codemap_dependency_graph_tracks_package_and_relative_imports(tmp_path: Path):
     pkg = tmp_path / "pkg"
     pkg.mkdir()
     (pkg / "__init__.py").write_text("", encoding="utf-8")
@@ -26,15 +26,11 @@ def test_ast_blast_radius_tracks_from_pkg_import_mod(tmp_path: Path):
     (tmp_path / "service.py").write_text("from pkg import core\n", encoding="utf-8")
     (tmp_path / "test_service.py").write_text("import service\n", encoding="utf-8")
 
-    blast = compute_ast_blast_radius(tmp_path, "pkg/core.py")
-    assert "service.py" in blast["affected_modules"]
-    assert "test_service.py" in blast["affected_tests"]
-    assert blast["blast_score"] > 0
-
-    # Relative import: pkg/helper.py -> from . import core
     (pkg / "helper.py").write_text("from . import core\n", encoding="utf-8")
-    blast_rel = compute_ast_blast_radius(tmp_path, "pkg/core.py")
-    assert "pkg/helper.py" in blast_rel["affected_modules"]
+    graph = codemap.build_dependency_graph(codemap.generate_codemap(tmp_path))
+    assert "service.py" in graph["reverse_adjacency"]["pkg/core.py"]
+    assert "pkg/helper.py" in graph["reverse_adjacency"]["pkg/core.py"]
+    assert graph["reverse_adjacency"]["service.py"] == ["test_service.py"]
 
 
 def test_swarm_boundary_contracts_detect_mismatch_and_guards(tmp_path: Path):

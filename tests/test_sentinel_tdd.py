@@ -6,6 +6,22 @@ from pathlib import Path
 from autoharness import sentinel
 
 
+def test_tdd_phases_are_available_from_cli(tmp_path, capsys):
+    import json
+    from autoharness import cli
+    command = f'"{sys.executable}" -c "from pathlib import Path; assert Path(\'fixed.txt\').is_file()"'
+    prefix = ['--project', str(tmp_path), 'sentinel']
+    assert cli.main(prefix + ['red', '--test-command', command, '--json']) == 0
+    assert json.loads(capsys.readouterr().out)['phase'] == 'red'
+    assert cli.main(prefix + ['green', '--json']) == 1
+    assert json.loads(capsys.readouterr().out)['phase'] == 'green'
+    (tmp_path / 'fixed.txt').write_text('fixed', encoding='utf-8')
+    assert cli.main(prefix + ['green', '--json']) == 0
+    assert json.loads(capsys.readouterr().out)['phase'] == 'green'
+    assert cli.main(prefix + ['tdd-status', '--json']) == 0
+    assert json.loads(capsys.readouterr().out)['status'] == 'completed'
+
+
 def test_tdd_red_phase_rejects_passing_test(tmp_path: Path):
     # python -c "sys.exit(0)" exits 0 -> should be rejected in red phase
     res = sentinel.record_tdd_red_phase(tmp_path, test_command=f'"{sys.executable}" -c "import sys; sys.exit(0)"')

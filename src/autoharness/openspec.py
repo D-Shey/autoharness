@@ -34,11 +34,6 @@ OPENSPEC_DIRS = {"openspec", ".openspec"}
 OPENSPEC_FILES = {".openspec.yaml", ".openspec.yml", "openspec.yaml", "openspec.yml", "openspec.json"}
 
 
-def is_openspec_installed() -> bool:
-    """Return True if openspec or opsx CLI is installed on system PATH."""
-    return bool(find_openspec_cli())
-
-
 def find_openspec_cli() -> str | None:
     """Find the path to the openspec or opsx CLI executable."""
     candidates = ["openspec", "openspec.ps1", "openspec.cmd", "openspec.exe", "opsx", "opsx.cmd", "opsx.exe"]

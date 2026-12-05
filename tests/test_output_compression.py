@@ -170,6 +170,24 @@ def test_cli_skim(tmp_path, capsys):
     assert Path(out["raw_log_path"]).exists()
 
 
+def test_skim_missing_file_is_never_executed(tmp_path, capsys):
+    from types import SimpleNamespace
+    marker = tmp_path / 'executed.txt'
+    args = SimpleNamespace(target=f'echo injected > "{marker}"', json=True)
+    assert cli.cmd_skim(args, SimpleNamespace(root=tmp_path), None) != 0
+    assert not marker.exists()
+    assert json.loads(capsys.readouterr().out)['status'] == 'error'
+
+
+def test_skim_explicit_command_times_out(tmp_path, capsys):
+    from types import SimpleNamespace
+    import sys
+    args = SimpleNamespace(target=f'"{sys.executable}" -c "import time; time.sleep(2)"',
+                           execute_command=True, timeout=0.1, json=True)
+    assert cli.cmd_skim(args, SimpleNamespace(root=tmp_path), None) != 0
+    assert 'timed out' in json.loads(capsys.readouterr().out)['error'].lower()
+
+
 def test_gateway_compress_output(tmp_path):
     repo = tmp_path / "gw_repo"
     repo.mkdir()

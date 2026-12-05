@@ -88,4 +88,3 @@ def verify_visual_artifact(
         return {"passed": False, "reason": "invalid_png_header"}
 
     return {"passed": True, "reason": "ok", "bytes": len(data), "path": str(path)}
-    return {"kind": kind, **GUIDES[kind]}

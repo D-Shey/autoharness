@@ -1222,25 +1222,15 @@ def default_task_executor(task: SwarmTask, project_root: Path, execution_root: P
                 "success": False,
                 "cwd": str(effective_root),
             }
-    elif task.prompt:
-        duration = round(time.monotonic() - start_time, 3)
-        return {
-            "returncode": 0,
-            "stdout": f"Prompt evaluated for role [{task.role}]: {task.prompt}",
-            "stderr": "",
-            "duration": duration,
-            "success": True,
-            "cwd": str(effective_root),
-        }
-    else:
-        return {
-            "returncode": 0,
-            "stdout": "No command or prompt specified; task marked as completed.",
-            "stderr": "",
-            "duration": 0.0,
-            "success": True,
-            "cwd": str(effective_root),
-        }
+    return {
+        "returncode": 1,
+        "stdout": "",
+        "stderr": "No command executor configured; prompts require an explicit worker_fn.",
+        "duration": round(time.monotonic() - start_time, 3),
+        "success": False,
+        "cwd": str(effective_root),
+    }
+
 
 
 def execute_swarm_plan(
@@ -1394,9 +1384,8 @@ def execute_swarm_plan(
             ]
 
             if not candidate_tasks and not running_tasks:
-                with state_lock:
-                    for t in pending_tasks:
-                        update_task_state(t.id, "blocked", {"error": "Dependencies could not be satisfied", "success": False})
+                for t in pending_tasks:
+                    update_task_state(t.id, "blocked", {"error": "Dependencies could not be satisfied", "success": False})
                 break
 
             # Lease checking for candidates
@@ -1425,9 +1414,8 @@ def execute_swarm_plan(
 
             if not dispatched and not running_tasks:
                 # Deadlock in lease configuration: mark blocked
-                with state_lock:
-                    for t in candidate_tasks:
-                        update_task_state(t.id, "blocked", {"error": "Unresolvable Intent Lease conflict", "success": False})
+                for t in candidate_tasks:
+                    update_task_state(t.id, "blocked", {"error": "Unresolvable Intent Lease conflict", "success": False})
                 break
 
             futures = []

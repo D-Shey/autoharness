@@ -5,7 +5,7 @@ from autoharness.lessons import skill_roi_recommendations
 from autoharness.telemetry import compute_skill_roi
 
 
-def test_compute_skill_roi_and_lessons_integration(tmp_path: Path, monkeypatch):
+def test_compute_skill_roi_and_lessons_integration(tmp_path: Path, monkeypatch, capsys):
     monkeypatch.setenv("AUTOHARNESS_HOME", str(tmp_path / "ah_home"))
     tasks_dir = tmp_path / ".autoharness" / "tasks"
     for idx, (skill, passed_flag, worst) in enumerate([
@@ -47,6 +47,16 @@ def test_compute_skill_roi_and_lessons_integration(tmp_path: Path, monkeypatch):
     assert actions["local:svg-noir"]["outcomes"]["friction"] == 2
     assert actions["local:clean-py"]["action"] == "keep_promoted"
     assert actions["local:clean-py"]["confirmed_insights"] == 3
+
+    # The existing lesson listing exposes these real task-derived recommendations.
+    from types import SimpleNamespace
+    from autoharness.commands.meta import cmd_lesson
+    from autoharness.env import Project
+
+    assert cmd_lesson(SimpleNamespace(action="list"), Project(tmp_path, "claude"), None) == 0
+    listing = json.loads(capsys.readouterr().out)
+    assert listing["insights"][0]["text"] == "Use stdlib"
+    assert listing["skill_roi"] == recs
 
 
 def test_backlog_v140_statuses_updated():

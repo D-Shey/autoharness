@@ -1,16 +1,16 @@
 """Code Mode sandbox runner for AutoHarness.
 
-Executes JavaScript/TypeScript code within an isolated Node.js VM context,
-bridging tool calls back to AutoHarness Gateway via stdio JSON-RPC.
+Executes JavaScript in a separate Node.js process with the Permission Model,
+bridging tool calls back to AutoHarness Gateway via stdio JSON-RPC. Neither
+node:vm nor the Permission Model is an OS sandbox for hostile code. Network
+restrictions depend on the Node.js version's Permission Model support.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
-import sys
 import threading
 import time
 from typing import Any, Callable
@@ -22,6 +22,12 @@ DEFAULT_TIMEOUT = 30.0
 RUNNER_SCRIPT = r"""
 const readline = require('node:readline');
 const vm = require('node:vm');
+
+// Unsupported runtimes must stop before reading or evaluating user code.
+if (!process.permission || !process.execArgv.includes('--permission')) {
+    process.stderr.write('Code Mode requires the Node.js Permission Model.\n');
+    process.exit(1);
+}
 
 const pending = new Map();
 let nextId = 1;
@@ -199,10 +205,6 @@ function initAndRun(payloadStr) {
 """
 
 
-class SandboxError(Exception):
-    """Raised when sandbox execution fails."""
-
-
 def execute(
     code: str,
     forward_fn: Callable[[str, str, dict], dict],
@@ -212,7 +214,7 @@ def execute(
     """Execute a JavaScript snippet in the Node.js sandbox.
 
     Args:
-        code: JavaScript/TypeScript code string.
+        code: JavaScript code string. TypeScript syntax is not supported.
         forward_fn: Callback function `forward(server, tool, args) -> dict` implementing tool calls.
         timeout: Execution timeout in seconds.
         node_binary: Custom path to Node.js executable.
@@ -228,8 +230,16 @@ def execute(
         }
 
     clean_env = child_env({})
+    # MCP servers may inherit runtime configuration; user code must not preload modules
+    # or widen permissions through NODE_OPTIONS or dynamic loader injection.
+    for key in list(clean_env):
+        if key.upper() in {"NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH"}:
+            clean_env.pop(key)
 
-    cmd = [node, "-e", RUNNER_SCRIPT]
+    # No --allow-* grants: deny filesystem, child processes, workers, addons, WASI,
+    # and network on Node versions which include network permissions.
+    # Older Node versions reject --permission and fail closed before user code runs.
+    cmd = [node, "--permission", "-e", RUNNER_SCRIPT]
 
     try:
         proc = subprocess.Popen(
@@ -279,8 +289,8 @@ def execute(
             if method == "call_tool":
                 req_id = msg.get("id")
                 params = msg.get("params") or {}
-                server = params.get("server")
-                tool = params.get("tool")
+                server = str(params.get("server") or "")
+                tool = str(params.get("tool") or "")
                 args = params.get("arguments") or {}
 
                 # Execute forward call in Gateway
@@ -341,7 +351,8 @@ def execute(
         proc.wait()
 
     if final_result is None:
-        err_msg = f"Execution timed out or runner exited unexpectedly after {timeout} seconds"
+        err_msg = (f"Execution timed out or runner exited unexpectedly (limit: {timeout} seconds). "
+                   "Code Mode requires a Node.js runtime supporting the Permission Model (--permission).")
         if stderr_err.strip():
             err_msg += f" (stderr: {stderr_err.strip()})"
         return {

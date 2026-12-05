@@ -6,9 +6,7 @@ Provides ranked full-text search across past rulings, lessons, followups, decisi
 """
 from __future__ import annotations
 
-import ast
 import json
-import keyword
 import re
 import sqlite3
 import time
@@ -16,50 +14,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS memory_docs (
-    id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    source TEXT NOT NULL,
-    title TEXT,
-    content TEXT NOT NULL,
-    metadata TEXT,
-    updated_at REAL NOT NULL
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
-    title,
-    content,
-    content='memory_docs',
-    content_rowid='rowid'
-);
-
-CREATE TRIGGER IF NOT EXISTS memory_docs_ai AFTER INSERT ON memory_docs BEGIN
-    INSERT INTO memory_fts(rowid, title, content) VALUES (new.rowid, new.title, new.content);
-END;
-
-CREATE TRIGGER IF NOT EXISTS memory_docs_ad AFTER DELETE ON memory_docs BEGIN
-    INSERT INTO memory_fts(memory_fts, rowid, title, content) VALUES('delete', old.rowid, old.title, old.content);
-END;
-
-CREATE TRIGGER IF NOT EXISTS memory_docs_au AFTER UPDATE ON memory_docs BEGIN
-    INSERT INTO memory_fts(memory_fts, rowid, title, content) VALUES('delete', old.rowid, old.title, old.content);
-    INSERT INTO memory_fts(rowid, title, content) VALUES (new.rowid, new.title, new.content);
-END;
-"""
-
-
-def get_memory_db(project_root: Path) -> sqlite3.Connection:
-    """Connect to or initialize the SQLite memory database in .autoharness/memory.db."""
-    state_dir = project_root / ".autoharness"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    db_path = state_dir / "memory.db"
-    con = sqlite3.connect(str(db_path))
-    con.row_factory = sqlite3.Row
-    with con:
-        con.executescript(SCHEMA)
-    return con
-
+from autoharness.code_references import collect_file_ast_symbols, extract_code_references
+from autoharness.memory_store import SCHEMA, get_memory_db, search_memory
 
 def reconcile_and_store(
     con: sqlite3.Connection,
@@ -134,82 +90,6 @@ def reconcile_and_store(
             except sqlite3.Error:
                 pass
         raise
-
-
-def search_memory(
-    con: sqlite3.Connection,
-    query: str,
-    kind: str | None = None,
-    limit: int = 5,
-) -> list[dict[str, Any]]:
-    """Search memory using FTS5 with BM25 ranking.
-
-    Returns list of dicts with match details, BM25 score, and contextual snippets.
-    """
-    if not query or not query.strip():
-        return []
-
-    # Format tokens for FTS5 prefix/match queries safely
-    tokens = re.findall(r'[\w\u0400-\u04FF]+', query.strip())
-    if not tokens:
-        return []
-    fts_query = " ".join(f'"{t}"*' for t in tokens)
-
-    cur = con.cursor()
-    if kind and kind != "all":
-        sql = """
-            SELECT d.id, d.kind, d.source, d.title, d.content, d.metadata, d.updated_at,
-                   bm25(memory_fts) as rank
-            FROM memory_fts f
-            JOIN memory_docs d ON f.rowid = d.rowid
-            WHERE memory_fts MATCH ? AND d.kind = ?
-            ORDER BY rank
-            LIMIT ?
-        """
-        params = (fts_query, kind, limit)
-    else:
-        sql = """
-            SELECT d.id, d.kind, d.source, d.title, d.content, d.metadata, d.updated_at,
-                   bm25(memory_fts) as rank
-            FROM memory_fts f
-            JOIN memory_docs d ON f.rowid = d.rowid
-            WHERE memory_fts MATCH ?
-            ORDER BY rank
-            LIMIT ?
-        """
-        params = (fts_query, limit)
-
-    try:
-        rows = cur.execute(sql, params).fetchall()
-    except sqlite3.OperationalError:
-        # Fallback to simple LIKE if FTS expression has syntax peculiarities
-        fallback_sql = """
-            SELECT id, kind, source, title, content, metadata, updated_at, 0.0 as rank
-            FROM memory_docs
-            WHERE (lower(title) LIKE ? OR lower(content) LIKE ?)
-        """
-        param_str = f"%{query.lower()}%"
-        if kind and kind != "all":
-            fallback_sql += " AND kind = ? LIMIT ?"
-            rows = cur.execute(fallback_sql, (param_str, param_str, kind, limit)).fetchall()
-        else:
-            fallback_sql += " LIMIT ?"
-            rows = cur.execute(fallback_sql, (param_str, param_str, limit)).fetchall()
-
-    results = []
-    for r in rows:
-        meta = json.loads(r["metadata"]) if r["metadata"] else {}
-        results.append({
-            "id": r["id"],
-            "kind": r["kind"],
-            "source": r["source"],
-            "title": r["title"] or "",
-            "content": r["content"],
-            "metadata": meta,
-            "updated_at": r["updated_at"],
-            "score": round(float(r["rank"]), 4),
-        })
-    return results
 
 
 def index_project_memory(project_root: Path) -> dict[str, int]:
@@ -329,10 +209,6 @@ def index_project_memory(project_root: Path) -> dict[str, int]:
     return counts
 
 
-PATH_PATTERN = re.compile(
-    r'(?<![/\w\.-])(?:[a-zA-Z0-9_.-]+[/\\])+[a-zA-Z0-9_.-]+\.(?:py|json|md|yaml|yml|toml|txt|sh|bat|ps1|ts|js|html|css|sql)(?![/\w\.-])'
-)
-
 POSITIVE_KEYWORDS = {
     "always", "allow", "allowed", "enable", "enabled", "require", "required",
     "permit", "permitted", "всегда", "разрешено", "используй", "обязательно",
@@ -354,81 +230,6 @@ COMMON_STOPWORDS = {
     "issues", "result", "results", "tested", "passed", "failed", "verified",
     "running", "written", "first", "second", "third", "which", "there", "their",
 }
-
-
-PROSE_SYMBOLS = set(keyword.kwlist) | {
-    "has", "have", "had", "was", "were", "been", "be", "do", "does", "did",
-    "used", "removed", "added", "deleted", "fixed", "called", "defined",
-    "created", "modified", "passed", "failed", "named", "found", "seen",
-    "taken", "given", "run", "runs", "set", "sets", "like", "such", "well",
-    "here", "then", "when", "what", "which", "where", "with", "both", "each",
-    "methods", "functions", "classes", "definitions", "symbols", "modules",
-}
-
-
-def extract_code_references(
-    content: str,
-    metadata: dict[str, Any] | None = None,
-) -> tuple[set[str], set[str]]:
-    """Extract referenced file paths and code symbols from memory content and metadata."""
-    paths: set[str] = set()
-    symbols: set[str] = set()
-
-    meta = metadata or {}
-    for key in ("file", "path"):
-        val = meta.get(key)
-        if isinstance(val, str) and val.strip():
-            clean = val.strip().replace("\\", "/").strip("`'\"()[],;:")
-            # Do not treat review artifact names as workspace files
-            if clean and not clean.startswith("critic-"):
-                paths.add(clean)
-
-    for key in ("symbol", "symbols", "function", "class", "method"):
-        val = meta.get(key)
-        if isinstance(val, str) and val.strip():
-            symbols.add(val.strip().strip("`'\"()[],;:"))
-        elif isinstance(val, list):
-            for s in val:
-                if isinstance(s, str) and s.strip():
-                    symbols.add(s.strip().strip("`'\"()[],;:"))
-
-    # Extract paths from content
-    for m in PATH_PATTERN.finditer(content):
-        raw = m.group(0).strip("`'\"()[],;:")
-        if not raw.startswith(("http:", "https:", "ftp:", "file:")):
-            paths.add(raw.replace("\\", "/"))
-
-    # Extract explicit def / class / function references from content (strictly backticked identifiers)
-    for m in re.finditer(r'(?:def|class|function|method)\s+`([a-zA-Z_]\w*)`', content):
-        sym = m.group(1)
-        if len(sym) >= 2 and sym.lower() not in PROSE_SYMBOLS:
-            symbols.add(sym)
-
-    return paths, symbols
-
-
-def collect_file_ast_symbols(file_path: Path) -> set[str]:
-    """Parse a Python source file and extract function, class, and assignment symbol names."""
-    if not file_path.is_file() or file_path.suffix != ".py":
-        return set()
-    try:
-        source = file_path.read_text(encoding="utf-8", errors="replace")
-        tree = ast.parse(source, filename=str(file_path))
-    except (SyntaxError, OSError):
-        return set()
-
-    symbols = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            symbols.add(node.name)
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    symbols.add(target.id)
-        elif isinstance(node, ast.AnnAssign):
-            if isinstance(node.target, ast.Name):
-                symbols.add(node.target.id)
-    return symbols
 
 
 def detect_statement_polarity(text: str) -> str:

@@ -7,11 +7,9 @@ Simulates action consequences before human-in-the-loop approvals or tool executi
 """
 from __future__ import annotations
 
-import ast
 import re
 import shlex
 import subprocess
-from collections import deque
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -185,9 +183,10 @@ def is_git_tracked(file_path: Path, project_root: Path | None) -> bool:
             capture_output=True,
             text=True,
             check=False,
+            timeout=10,
         )
         return res.returncode == 0
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
@@ -570,7 +569,7 @@ def format_consequence_manifest(simulation: dict[str, Any]) -> str:
     return "\n".join(lines).strip()
 
 
-# --- ThreatDefence Agentic Attack Signatures & AST Blast-Radius Graph ---
+# --- ThreatDefence Agentic Attack Signatures ---
 
 AGENTIC_THREAT_SIGNATURES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("TD-EXFIL-ENV", re.compile(r"\b(?:env|printenv|set)\b.*\|\s*(?:curl|wget|nc|python)\b", re.I), "Environment variable exfiltration pipeline"),
@@ -588,91 +587,3 @@ def scan_agent_threat_signatures(command: str) -> list[dict[str, str]]:
         if pattern.search(command or ""):
             hits.append({"id": sig_id, "description": desc})
     return hits
-
-
-def compute_ast_blast_radius(project_root: Path, target_file: str | Path) -> dict[str, Any]:
-    """Compute transitive Python import blast radius for target_file using pure stdlib AST."""
-    root = project_root.resolve()
-    tpath = Path(target_file)
-    if not tpath.is_absolute():
-        tpath = (root / tpath).resolve()
-    else:
-        tpath = tpath.resolve()
-
-    try:
-        rel_target = tpath.relative_to(root).as_posix()
-    except ValueError:
-        rel_target = tpath.name
-
-    target_mod = rel_target[:-3].replace("/", ".") if rel_target.endswith(".py") else rel_target
-    if target_mod.startswith("src."):
-        target_mod = target_mod[4:]
-    target_leaf = target_mod.split(".")[-1]
-
-    py_files = [
-        p for p in root.rglob("*.py")
-        if not any(part in {".venv", "venv", "__pycache__", ".git", ".autoharness"} for part in p.parts)
-    ]
-
-    mod_by_file: dict[str, str] = {}
-    imports_by_mod: dict[str, set[str]] = {}
-    for pyf in py_files:
-        rel = pyf.relative_to(root).as_posix()
-        mod = rel[:-3].replace("/", ".")
-        if mod.startswith("src."):
-            mod = mod[4:]
-        mod_by_file[rel] = mod
-        imported: set[str] = set()
-        try:
-            tree = ast.parse(pyf.read_text(encoding="utf-8", errors="replace"))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        imported.add(alias.name)
-                elif isinstance(node, ast.ImportFrom):
-                    if node.level > 0:
-                        pkg_parts = mod.split(".")[:-node.level]
-                        base_mod = ".".join([*pkg_parts, node.module]) if node.module else ".".join(pkg_parts)
-                    else:
-                        base_mod = node.module or ""
-                    if base_mod:
-                        imported.add(base_mod)
-                    for alias in node.names:
-                        if alias.name != "*":
-                            imported.add(f"{base_mod}.{alias.name}" if base_mod else alias.name)
-        except SyntaxError:
-            pass
-        imports_by_mod[mod] = imported
-
-    reverse_deps: dict[str, set[str]] = {}
-    for rel, mod in mod_by_file.items():
-        for imp in imports_by_mod.get(mod, set()):
-            reverse_deps.setdefault(imp, set()).add(rel)
-
-    affected: set[str] = set()
-    queue: deque[str] = deque([target_mod, target_leaf])
-    visited_mods: set[str] = set()
-    while queue:
-        cur = queue.popleft()
-        if cur in visited_mods:
-            continue
-        visited_mods.add(cur)
-        for dep_rel in reverse_deps.get(cur, set()):
-            if dep_rel != rel_target and dep_rel not in affected:
-                affected.add(dep_rel)
-                dep_mod = mod_by_file.get(dep_rel, "")
-                if dep_mod:
-                    queue.append(dep_mod)
-                    queue.append(dep_mod.split(".")[-1])
-
-    affected_tests = sorted(f for f in affected if f.startswith("tests/") or "/test_" in f or Path(f).name.startswith("test_"))
-    affected_code = sorted(f for f in affected if f not in affected_tests)
-    blast_score = min(100, len(affected_code) * 15 + len(affected_tests) * 5)
-    return {
-        "target": rel_target,
-        "target_module": target_mod,
-        "affected_modules": affected_code,
-        "affected_tests": affected_tests,
-        "total_impacted": len(affected),
-        "blast_score": blast_score,
-    }

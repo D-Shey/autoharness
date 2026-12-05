@@ -4,17 +4,25 @@ from __future__ import annotations
 import json
 import time
 
-from autoharness.env import HarnessError, Task
+from pathlib import Path
+from typing import Protocol
+
+from autoharness.state_primitives import HarnessError
 
 
-def append(task: Task, action: str, **details) -> dict:
+class TaskAudit(Protocol):
+    @property
+    def dir(self) -> Path: ...
+
+
+def append(task: TaskAudit, action: str, **details) -> dict:
     event = {"time": time.time(), "action": action, **details}
     with (task.dir / "decisions.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(event, ensure_ascii=False) + "\n")
     return event
 
 
-def read(task: Task) -> list[dict]:
+def read(task: TaskAudit) -> list[dict]:
     path = task.dir / "decisions.jsonl"
     if not path.exists():
         return []

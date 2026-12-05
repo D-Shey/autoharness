@@ -13,7 +13,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from autoharness import memory, transactions
+from autoharness import transactions
+from autoharness.code_references import collect_file_ast_symbols, extract_code_references
 
 CANONICAL_SECTIONS: dict[str, str] = {
     "glossary": "Glossary",
@@ -101,7 +102,7 @@ def _parse_entry(raw_line: str, section_key: str, section_title: str, line: int 
                 term, text = left.strip(), right.strip()
     else:
         text = body
-    paths, symbols = memory.extract_code_references(body)
+    paths, symbols = extract_code_references(body)
     return {
         "section": section_key,
         "section_title": section_title,
@@ -349,7 +350,7 @@ def validate_ontology(project_root: Path) -> dict[str, Any]:
             elif p_path.suffix == ".py":
                 existing_py.append(p_path)
                 if p_path not in ast_cache:
-                    ast_cache[p_path] = memory.collect_file_ast_symbols(p_path)
+                    ast_cache[p_path] = collect_file_ast_symbols(p_path)
 
         if existing_py and item["symbols"]:
             all_syms = set()

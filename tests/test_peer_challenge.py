@@ -20,7 +20,7 @@ def test_extract_critic_claims():
     assert any("timeout" in c for c in claims)
 
 
-def test_peer_challenge_all_overruled():
+def test_peer_challenge_matching_evidence_requires_review():
     # Author provides evidence covering all points
     code_evidence = {
         "account.py": "def validate_balance(b): if b < 0: raise ValueError('negative balance error')",
@@ -36,13 +36,13 @@ def test_peer_challenge_all_overruled():
     assert challenge["total_claims"] == 3
 
     resolution = reviewers.synthesize_peer_resolution(challenge)
-    assert resolution["resolution"] == "overruled"
-    assert resolution["revised_verdict"] == "met"
-    assert resolution["points_overruled"] == 3
+    assert resolution["resolution"] == "unresolved"
+    assert resolution["revised_verdict"] == "missing"
+    assert resolution["points_overruled"] == 0
     assert resolution["points_upheld"] == 0
 
 
-def test_peer_challenge_partial_compromise():
+def test_peer_challenge_partial_evidence_requires_review():
     # Evidence for only one claim
     code_evidence = {
         "account.py": "def validate_balance(b): if b < 0: raise ValueError('negative balance error')",
@@ -54,13 +54,13 @@ def test_peer_challenge_partial_compromise():
         code_evidence=code_evidence,
     )
     resolution = reviewers.synthesize_peer_resolution(challenge)
-    assert resolution["resolution"] == "compromise"
-    assert resolution["revised_verdict"] == "partial"
-    assert resolution["points_overruled"] >= 1
-    assert resolution["points_upheld"] >= 1
+    assert resolution["resolution"] == "unresolved"
+    assert resolution["revised_verdict"] == "missing"
+    assert resolution["points_overruled"] == 0
+    assert resolution["points_unresolved"] == 3
 
 
-def test_peer_challenge_all_upheld():
+def test_peer_challenge_without_evidence_requires_review():
     challenge = reviewers.create_peer_challenge(
         SAMPLE_CRITIC_REVIEW,
         original_verdict="missing",
@@ -68,9 +68,9 @@ def test_peer_challenge_all_upheld():
         code_evidence={},
     )
     resolution = reviewers.synthesize_peer_resolution(challenge)
-    assert resolution["resolution"] == "upheld"
+    assert resolution["resolution"] == "unresolved"
     assert resolution["revised_verdict"] == "missing"
-    assert resolution["points_upheld"] == 3
+    assert resolution["points_unresolved"] == 3
 
     report = reviewers.format_peer_challenge_report(resolution)
-    assert "UPHELD" in report
+    assert "UNRESOLVED" in report

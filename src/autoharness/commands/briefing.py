@@ -7,13 +7,11 @@ from autoharness import agents, evidence, lessons, library, runs, text, vague
 from autoharness.commands.common import cli_ref, out
 from autoharness.commands.discovery import local_mcp_name
 from autoharness.env import HarnessError
-from autoharness.hooks import _agent_mcp_servers, _agent_skills
+from autoharness.agent_tools import DOMAIN, _agent_mcp_servers, _agent_skills, _skills_not_installed
 
 CREATE_RE = re.compile(r"\bcreate\s+`?([a-z0-9][a-z0-9-]{1,63})`?")
 
 
-DOMAIN = re.compile(r"^(?P<area>[^:]+):\s*(?P<how>skill|mcp|create)\s+(?P<name>[\w@./-]+)[^(]*"
-                    r"\(\s*searched:\s*(?P<query>[^)]+)\)\s*$", re.IGNORECASE)
 MIN_DOMAINS = 2
 
 
@@ -141,42 +139,6 @@ def _check_constraints(text: str, task) -> None:
                 f"--constraints: `{piece.strip()[:80]}...` quotes most of the task, which is the goal, not a limit "
                 "on it. Quote only the user's words that rule something out or require it (a version, a library to "
                 "use or avoid, offline, a deadline), or `none` if they set none.")
-
-
-def _skills_not_installed(project, task, templates: bool = True) -> list[str]:
-    """The skills and MCP servers the brief's areas are covered by that are not installed (for this task, kept in
-    the project, in the user's library, or already in the agent's config): an area is covered by what is in use,
-    not by its name. `templates` also names generated skills still left unfilled."""
-    lock = task.skills_lock()
-    have = set(lock) | set(project.kept()["skills"]) | {p.parent.name for p in _agent_skills(project)}
-    missing = []
-    for name, entry in (lock.items() if templates else ()):
-        skill_md = task.skills_dir / name / "SKILL.md"
-        if (entry.get("source") == "generated" and name not in task.info().get("planned_skills", [])
-                and skill_md.is_file() and library.FILL_MARKER in skill_md.read_text("utf-8")):
-            missing.append(f"skill `{name}` is still an unfilled template: fill in every section from the sources "
-                           "you read before it counts for an area")
-    for entry in task.info().get("brief", {}).get("domains", "").split(";"):
-        m = DOMAIN.match(entry.strip())
-        if m and m["how"].lower() == "skill":
-            name = m["name"].split("@")[-1]
-            if name not in have and not library.exists(name) and name not in task.info().get("planned_skills", []):
-                missing.append(f"area `{m['area'].strip()}` is covered by skill `{m['name']}`, not installed: "
-                               f"`autoharness inspect skill {m['name']}`, then `autoharness add skill {m['name']}`; if it "
-                               "cannot be installed or vetting rejects it, record the brief again with another "
-                               "candidate from your searches for that area, or `create` a skill for it")
-        elif m and m["how"].lower() == "mcp":
-            raw_name = m["name"].strip()
-            name = local_mcp_name(raw_name)
-            installed = {s.lower() for s in _agent_mcp_servers(project)} | {s.lower() for s in task.mcp_lock()}
-            stores = [project.agent.mcp_store(project.root), project.agent.user_mcp_store()]
-            if not (name.lower() in installed or raw_name.lower() in installed
-                    or any(s is not None and (s.has(name) or s.has(raw_name)) for s in stores)):
-                missing.append(f"area `{m['area'].strip()}` is covered by MCP server `{m['name']}`, not installed: "
-                               f"`autoharness inspect mcp {m['name']}`, then `autoharness add mcp {m['name']}`, and "
-                               "use it (through harness_call when it was added through the gateway); if it cannot "
-                               "be installed, record the brief again with another server from your searches")
-    return missing
 
 
 def _mcp_not_used(project, task) -> list[str]:

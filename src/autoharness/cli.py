@@ -13,18 +13,118 @@ import time
 from pathlib import Path
 
 from autoharness import __version__, agents, evidence, reviewers, runs
+
+# Explicit re-exports preserve cli_ref hooks and the historical CLI Python API.
 from autoharness.catalog import Catalog
-from autoharness.commands.briefing import *
-from autoharness.commands.common import *
-from autoharness.commands.discovery import *
-from autoharness.commands.lifecycle import *
-from autoharness.commands.meta import *
-from autoharness.commands.reviews import *
-from autoharness.commands.skills import *
-from autoharness.commands.subsystems import *
-from autoharness.commands.tools import *
+from autoharness.commands.common import out as out
+from autoharness.commands.briefing import (
+    _check_domains as _check_domains,
+    _constraint_matches as _constraint_matches,
+    cmd_brief as cmd_brief,
+)
+from autoharness.commands.discovery import (
+    DISCOVERY_BUDGET as DISCOVERY_BUDGET,
+    cmd_inspect as cmd_inspect,
+    cmd_need as cmd_need,
+    cmd_plan as cmd_plan,
+    cmd_recipe as cmd_recipe,
+    cmd_search as cmd_search,
+    discovery_queries as discovery_queries,
+    search_mcp_sources as search_mcp_sources,
+)
+from autoharness.commands.lifecycle import (
+    VERIFY_KINDS as VERIFY_KINDS,
+    cmd_init as cmd_init,
+    cmd_mode as cmd_mode,
+    cmd_teardown as cmd_teardown,
+    cmd_verify as cmd_verify,
+    discover as discover,
+)
+from autoharness.commands.meta import (
+    cmd_audit as cmd_audit,
+    cmd_decision as cmd_decision,
+    cmd_eval as cmd_eval,
+    cmd_followup as cmd_followup,
+    cmd_journal as cmd_journal,
+    cmd_lesson as cmd_lesson,
+    cmd_ruling as cmd_ruling,
+)
+from autoharness.commands.reviews import (
+    _skills_not_installed as _skills_not_installed,
+    cmd_approach as cmd_approach,
+    cmd_arbiter as cmd_arbiter,
+    cmd_arbitrate as cmd_arbitrate,
+    cmd_check as cmd_check,
+    cmd_critic as cmd_critic,
+    cmd_evidence as cmd_evidence,
+    cmd_review as cmd_review,
+)
+from autoharness.commands.skills import (
+    _configure_opencode_autonomous_directives as _configure_opencode_autonomous_directives,
+    _configure_zcode_autonomous_directives as _configure_zcode_autonomous_directives,
+    cmd_install_skill as cmd_install_skill,
+    cmd_skill as cmd_skill,
+    stale_skills as stale_skills,
+)
+from autoharness.commands.subsystems import (
+    cmd_codemap as cmd_codemap,
+    cmd_compact as cmd_compact,
+    cmd_drive as cmd_drive,
+    cmd_gateway as cmd_gateway,
+    cmd_memory as cmd_memory,
+    cmd_ontology as cmd_ontology,
+    cmd_openspec as cmd_openspec,
+    cmd_permissions as cmd_permissions,
+    cmd_probe as cmd_probe,
+    cmd_rewind as cmd_rewind,
+    cmd_sentinel as cmd_sentinel,
+    cmd_simulate as cmd_simulate,
+    cmd_skim as cmd_skim,
+    cmd_slot as cmd_slot,
+    cmd_stencil as cmd_stencil,
+    cmd_swarm as cmd_swarm,
+    cmd_truth as cmd_truth,
+    cmd_update as cmd_update,
+)
+from autoharness.commands.tools import (
+    EXIT_APPROVAL as EXIT_APPROVAL,
+    cmd_add as cmd_add,
+    cmd_config as cmd_config,
+    cmd_prune as cmd_prune,
+    cmd_remove as cmd_remove,
+    cmd_status as cmd_status,
+    cmd_vet as cmd_vet,
+    config as config,
+    resolve_mcp as resolve_mcp,
+    resolve_skill as resolve_skill,
+    vet as vet,
+)
 from autoharness.env import ContentChanged, HarnessError, Project, SkillRejected, npx_stage_skill
-from autoharness.hooks import *
+from autoharness.hooks import (
+    AGY_PRE_TOOL_MATCHER as AGY_PRE_TOOL_MATCHER,
+    HOOK_COMMAND as HOOK_COMMAND,
+    KIMI_PRE_TOOL_MATCHER as KIMI_PRE_TOOL_MATCHER,
+    OWNED as OWNED,
+    PRE_TOOL_MATCHER as PRE_TOOL_MATCHER,
+    REPEAT_LIMIT as REPEAT_LIMIT,
+    STALE_HOURS as STALE_HOURS,
+    _agy_prompt as _agy_prompt,
+    _earlier_level as _earlier_level,
+    _is_autoharness_call as _is_autoharness_call,
+    _reviewer_can_start as _reviewer_can_start,
+    agy_hook_command as agy_hook_command,
+    check_owner as check_owner,
+    cmd_agents as cmd_agents,
+    cmd_claim as cmd_claim,
+    cmd_hook as cmd_hook,
+    cmd_install_hook as cmd_install_hook,
+    cmd_waive as cmd_waive,
+    hook_command as hook_command,
+    install_hook as install_hook,
+    session_file as session_file,
+    session_state as session_state,
+    set_session_state as set_session_state,
+)
 
 
 ARGS_FILE = "--args-file"
@@ -355,7 +455,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("action", nargs="?", choices=["inspect", "export", "diff"], default="inspect", help="slot action")
     s.add_argument("--json", action="store_true", help="output structured JSON")
     s.add_argument("--target", help="target slots JSON file for diff action")
-    s = sub.add_parser("probe", help="Propose-Probe-Compose contrastive harness loop without ground truth")
+    s = sub.add_parser("probe", help="Prepare variants for external evaluation; compose requires measured results")
     s.add_argument("action", nargs="?", choices=["run", "propose", "compose"], default="run", help="probe action")
     s.add_argument("-k", type=int, default=2, help="number of contrastive candidate harness variants to probe (default: 2)")
     s.add_argument("--prompt", help="task prompt or objective for variant generation")
@@ -364,11 +464,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("target", help="path to log file or command string to execute and compress")
     s.add_argument("--kind", choices=["auto", "pytest", "diff", "traceback", "compiler", "generic"], default="auto", help="output format kind")
     s.add_argument("--max-lines", type=int, default=60, help="maximum lines for compressed output (default: 60)")
+    s.add_argument("--cmd", dest="execute_command", action="store_true", help="execute target as a command")
+    s.add_argument("--timeout", type=float, default=30.0, help="command timeout in seconds (default: 30)")
     s.add_argument("--no-save", action="store_true", help="do not persist full uncompressed output to disk")
     s.add_argument("--json", action="store_true", help="output structured JSON")
     s = sub.add_parser("sentinel", help="Self-Supervised Code Refinement & Regression Sentinel with Rollback Guard (Google Research Harness² model)")
-    s.add_argument("action", nargs="?", choices=["run", "snapshot", "rollback", "status"], default="status", help="sentinel action")
-    s.add_argument("--test-command", "-c", default="pytest", help="test suite command to execute (default: pytest)")
+    s.add_argument("action", nargs="?", choices=["run", "snapshot", "rollback", "status", "red", "green", "tdd-status"], default="status", help="sentinel action")
+    s.add_argument("--test-command", "-c", help="test suite command (default: pytest; green reuses the recorded red command)")
     s.add_argument("--auto-rollback", action="store_true", help="automatically rollback on test or anti-shim verification failure")
     s.add_argument("--pre-flight", action="store_true", help="run baseline pre-flight checks and capture baseline snapshot")
     s.add_argument("--no-shims", action="store_true", help="skip AST anti-shim check during verification")

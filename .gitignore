@@ -4,6 +4,7 @@ __pycache__/
 .autoharness/
 .venv/
 build/
+dist/
 .playwright-mcp/
 scratch/
 

@@ -33,10 +33,9 @@ def test_canonical_8_slots_inspection(tmp_path):
     assert res_slots["system_prompt"]["mode"] == "full"
     assert res_slots["skills"]["total_skills"] == 1
     assert "sample-skill" in res_slots["skills"]["installed"]
-    assert res_slots["guardrails"]["total_rules"] >= 3
-    assert res_slots["tool_guidance"]["strict_powershell"] is True
-    assert res_slots["subagents"]["default_topology"] == "coordinator_with_independent_critic"
-    assert res_slots["middleware"]["secret_masking_interceptor"] is True
+    assert inspection["read_only"] is True
+    assert res_slots["guardrails"]["enforcement_status"] == "unknown"
+    assert res_slots["middleware"]["enforcement_status"] == "unknown"
 
 
 def test_slots_export_and_diff(tmp_path):
@@ -46,7 +45,7 @@ def test_slots_export_and_diff(tmp_path):
 
     # Create modified head configuration
     head_data = json.loads(json.dumps(base_data))
-    head_data["slots"]["guardrails"]["rules"].append({"name": "CustomConstraint", "active": True})
+    head_data["slots"]["guardrails"]["settings"]["extra"] = "custom"
     head_data["slots"]["tool_guidance"]["strict_powershell"] = False
 
     diff_res = slots.diff_harness_slots(base_data, head_data)
@@ -107,7 +106,10 @@ def test_propose_variants_and_scoring(tmp_path):
 
 def test_propose_probe_compose_cycle(tmp_path):
     base_data = slots.inspect_harness_slots(tmp_path)
-    result = probe.run_propose_probe_compose(base_data, task_prompt="Refactor database access", k=2)
+    result = probe.run_propose_probe_compose(
+        base_data, task_prompt="Refactor database access", k=2,
+        runner_fn=lambda v: probe.ProbeTrajectory(v["id"], v["name"], verification_passed=True),
+    )
 
     assert result["k"] == 2
     assert result["variants_count"] == 2
@@ -188,17 +190,17 @@ def test_cli_probe_commands(tmp_path, capsys):
 
     # 1. CLI probe (Markdown report)
     ret = cli.cmd_probe(FakeArgs(), FakeProject(), None)
-    assert ret == 0
+    assert ret != 0
     out = capsys.readouterr().out
     assert "# Propose–Probe–Compose Contrastive Report" in out
 
     # 2. CLI probe (--json)
     FakeArgs.json = True
     ret = cli.cmd_probe(FakeArgs(), FakeProject(), None)
-    assert ret == 0
+    assert ret != 0
     out_json = capsys.readouterr().out
     data = json.loads(out_json)
-    assert data["status"] == "ok"
+    assert data["status"] == "unavailable"
     assert "probe" in data
 
 

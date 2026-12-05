@@ -28,6 +28,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import Any
 
 from autoharness import reviewers, rulings, text
 from autoharness.env import HarnessError, Task
@@ -398,7 +399,10 @@ def add(task: Task, path: Path, kind: str, note: str = "", extra: dict | None = 
 
 def _git(root: Path, *args: str, ok=(0,)) -> bytes:
     """git's output as bytes: a patch must keep its line endings to stay appliable."""
-    proc = subprocess.run(["git", *args], cwd=root, capture_output=True, stdin=subprocess.DEVNULL)
+    try:
+        proc = subprocess.run(["git", *args], cwd=root, capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
+    except subprocess.TimeoutExpired as e:
+        raise HarnessError(f"git {' '.join(args)} timed out after {e.timeout}s") from e
     if proc.returncode not in ok:
         err = proc.stderr.decode("utf-8", "replace").strip()[-400:]
         raise HarnessError(f"git {' '.join(args)} failed: {err}")

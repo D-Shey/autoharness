@@ -167,7 +167,7 @@ def snapshot_files(root: Path, paths: list[Path], label: str = '') -> dict:
         files_state: dict[str, dict] = {}
         for raw in paths:
             p = raw if raw.is_absolute() else (root_resolved / raw)
-            rel = p.resolve().relative_to(root_resolved).as_posix()
+            rel = p.relative_to(root_resolved).as_posix()
             target = _target(root_resolved, rel)
             if target.is_dir():
                 raise OSError(f'cannot snapshot directory: {rel}')
@@ -230,8 +230,17 @@ def rewind_snapshot(root: Path, snapshot_id: str = '') -> dict:
 
         restored: list[str] = []
         deleted: list[str] = []
+        prepared = []
         for rel, state in target_snap.get('files', {}).items():
             path = _target(root_resolved, rel)
+            if path.is_dir():
+                raise OSError(f'cannot overwrite directory during rewind: {rel}')
+            data = base64.b64decode(state['content_b64'], validate=True) if state.get('exists') else None
+            if data is not None and _digest(data) != state.get('sha256'):
+                raise OSError(f'corrupt snapshot content: {rel}')
+            prepared.append((rel, state, path, data))
+
+        for rel, state, path, data in prepared:
             if state.get('exists'):
                 if path.is_dir():
                     raise OSError(f'cannot overwrite directory during rewind: {rel}')

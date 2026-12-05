@@ -18,8 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from autoharness import text, vague
-from autoharness.env import RUNTIME_JUNK, HarnessError, _hash_dir
-from autoharness.recipes import home
+from autoharness.state_primitives import RUNTIME_JUNK, HarnessError, _hash_dir, home
 from autoharness.trust import TrustReport, scan_skill
 
 FILL_MARKER = "<!-- autoharness: fill in -->"

@@ -8,7 +8,6 @@ waits for its answer, the autoharness hook neither gates nor prompts them.
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -158,85 +157,23 @@ def create_peer_challenge(
 
 
 def synthesize_peer_resolution(challenge: dict[str, Any]) -> dict[str, Any]:
-    """Evaluate contested review claims against provided code evidence and determine consensus resolution."""
+    """Prepare manual review; text overlap cannot establish an independent verdict."""
     claims = challenge.get("claims", [])
-    evidence = challenge.get("evidence", {})
-    orig_verdict = challenge.get("original_verdict", "missing")
-
-    if not claims:
-        return {
-            "resolution": "upheld",
-            "revised_verdict": orig_verdict,
-            "points_evaluated": 0,
-            "points_overruled": 0,
-            "points_upheld": 0,
-            "rationale": "No specific claims were contested.",
-        }
-
-    overruled_count = 0
-    upheld_count = 0
-    evaluations = []
-
-    for item in claims:
-        claim_text = str(item.get("critic_claim", "")).lower()
-        defense_val = item.get("author_defense", "")
-        defense = json.dumps(defense_val).lower() if isinstance(defense_val, (dict, list)) else str(defense_val).lower()
-
-        refuted = False
-        refuting_evidence = ""
-        for file_key, content in evidence.items():
-            content_lower = content.lower()
-            words = [w for w in re.findall(r"\w{4,}", claim_text) if w not in ("missing", "cannot", "does", "should", "without", "failed")]
-            matching_words = sum(1 for w in words if w in content_lower)
-            if matching_words >= min(2, len(words)) and len(words) >= 1:
-                refuted = True
-                refuting_evidence = file_key
-                break
-
-        if not refuted and ("line " in defense or "implemented in" in defense or "tested in" in defense):
-            refuted = True
-            refuting_evidence = "author_defense_reference"
-
-        if refuted:
-            overruled_count += 1
-            evaluations.append({
-                "claim_id": item["id"],
-                "outcome": "overruled",
-                "evidence": refuting_evidence or "code_evidence_match",
-                "rationale": f"Critic claim was disproved by evidence in {refuting_evidence or 'codebase'}.",
-            })
-        else:
-            upheld_count += 1
-            evaluations.append({
-                "claim_id": item["id"],
-                "outcome": "upheld",
-                "evidence": "none",
-                "rationale": "Claim remains substantiated based on available evidence.",
-            })
-
-    total = len(claims)
-    if overruled_count == total:
-        resolution = "overruled"
-        revised_verdict = "met"
-        rationale = f"All {total} critic claims were successfully refuted with code evidence."
-    elif overruled_count > 0:
-        resolution = "compromise"
-        revised_verdict = "partial" if orig_verdict in ("missing", "contradicts") else orig_verdict
-        rationale = f"{overruled_count} of {total} claims were refuted; remaining claims were upheld."
-    else:
-        resolution = "upheld"
-        revised_verdict = orig_verdict
-        rationale = f"Critic verdict upheld: none of the {total} claims were refuted by evidence."
-
+    verdict = challenge.get("original_verdict", "missing")
     return {
-        "resolution": resolution,
-        "original_verdict": orig_verdict,
-        "revised_verdict": revised_verdict,
-        "points_evaluated": total,
-        "points_overruled": overruled_count,
-        "points_upheld": upheld_count,
-        "evaluations": evaluations,
-        "rationale": rationale,
+        "resolution": "unresolved" if claims else "upheld",
+        "original_verdict": verdict,
+        "revised_verdict": verdict,
+        "points_evaluated": 0,
+        "points_overruled": 0,
+        "points_upheld": 0,
+        "points_unresolved": len(claims),
+        "evaluations": [{
+            "claim_id": item["id"],
+            "outcome": "unresolved",
+            "rationale": "Requires manual or independent reviewer assessment of the attached evidence.",
+        } for item in claims],
+        "rationale": "No independent verdict supplied; original critic verdict remains unchanged.",
     }
 
 
@@ -245,13 +182,13 @@ def format_peer_challenge_report(res: dict[str, Any]) -> str:
     lines = [
         f"### Peer Review Challenge Synthesis: `{res['resolution'].upper()}`",
         f"- **Original Verdict:** `{res['original_verdict']}` ➔ **Revised Verdict:** `{res['revised_verdict']}`",
-        f"- **Scorecard:** {res['points_overruled']}/{res['points_evaluated']} claims overruled, {res['points_upheld']} upheld",
+        f"- **Scorecard:** {res['points_overruled']}/{res['points_evaluated']} claims overruled, {res['points_upheld']} upheld, {res.get('points_unresolved', 0)} unresolved",
         f"- **Rationale:** {res['rationale']}",
     ]
     if res.get("evaluations"):
         lines.append("\n#### Itemized Evaluations:")
         for ev in res["evaluations"]:
-            icon = "✅ Overruled" if ev["outcome"] == "overruled" else "❌ Upheld"
+            icon = ev["outcome"].capitalize()
             lines.append(f"- **[{ev['claim_id']}] {icon}:** {ev['rationale']}")
     return "\n".join(lines)
 

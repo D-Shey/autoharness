@@ -1,12 +1,9 @@
-"""LEANN-style selective recomputation vector index and hybrid RRF search.
+"""Word/character n-gram feature hashing with cosine search and hybrid RRF.
 
-Zero-runtime dependencies (pure Python standard library).
-Provides:
-  - In-process compact vectorization using feature hashing (word + subword n-grams) into L2-normalized vectors.
-  - Cosine similarity computation with 97% storage savings via compact packed binary embeddings (struct pack).
-  - Selective recomputation: recomputes or validates representations dynamically on demand.
-  - Reciprocal Rank Fusion (RRF) hybrid retrieval merging BM25 and vector semantic similarity.
-  - Integration with AutoHarness project memory (.autoharness/memory.db).
+Uses 256 signed hash buckets stored as 1024-byte float32 blobs per document.
+This is lexical similarity with hash collisions, not learned semantic embeddings
+or a LEANN index. Updated documents are rehashed during explicit synchronization.
+Search scans every stored candidate vector. Uses only the Python standard library.
 """
 from __future__ import annotations
 
@@ -20,6 +17,8 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+
+from autoharness.memory_store import get_memory_db, search_memory
 
 # Default vector dimensionality (compact yet highly discriminative)
 VECTOR_DIM = 256
@@ -45,7 +44,7 @@ def compute_embedding(text: str, dim: int = VECTOR_DIM) -> list[float]:
     """Compute an L2-normalized vector embedding using signed feature hashing (hashing trick).
 
     Pure Python standard library implementation with zero external dependencies.
-    Produces deterministic, collision-resistant compact semantic vectors.
+    Produces deterministic lexical vectors; unrelated features may collide.
     """
     tokens = tokenize_text(text)
     if not tokens:
@@ -155,7 +154,7 @@ def search_vectors(
     kind: str | None = None,
     limit: int = 5,
 ) -> list[dict[str, Any]]:
-    """Perform vector semantic search using cosine similarity across stored embeddings."""
+    """Perform lexical cosine search across all stored hashed vectors."""
     init_vector_table(con)
     query_vec = compute_embedding(query)
     if all(x == 0.0 for x in query_vec):
@@ -211,10 +210,9 @@ def hybrid_search(
 
     Formula: RRF_score(d) = sum(1 / (k + rank_i(d)))
     """
-    from autoharness import memory
 
     # 1. Get BM25 results from FTS5
-    bm25_results = memory.search_memory(con, query, kind=kind, limit=limit * 2)
+    bm25_results = search_memory(con, query, kind=kind, limit=limit * 2)
 
     # 2. Get Vector cosine results
     vector_results = search_vectors(con, query, kind=kind, limit=limit * 2)
@@ -252,8 +250,7 @@ def hybrid_search(
 
 def sync_memory_vectors(project_root: Path) -> int:
     """Ensure all documents in .autoharness/memory.db have compact vector embeddings."""
-    from autoharness import memory
-    con = memory.get_memory_db(project_root)
+    con = get_memory_db(project_root)
     init_vector_table(con)
     try:
         # Select documents that either have no vector or whose updated_at is newer

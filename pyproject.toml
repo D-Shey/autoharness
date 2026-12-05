@@ -35,6 +35,10 @@ Changelog = "https://github.com/D-Shey/autoharness/blob/main/CHANGELOG.md"
 [project.optional-dependencies]
 dev = [
     "pytest>=8",
+    "pytest-xdist>=3.6,<4",
+    "ruff>=0.9,<1",
+    "mypy>=1.14,<3",
+    "vulture>=2.14,<3",
     "tree-sitter>=0.23.0",
     "tree-sitter-javascript>=0.23.0",
     "tree-sitter-typescript>=0.23.0",
@@ -58,3 +62,38 @@ autoharness = ["data/*.json", "data/lang/*.json", "skill/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# Start with correctness failures across all production modules. Style rules can
+# expand separately without hiding existing failures behind a blanket baseline.
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82", "F403", "F405"]
+
+# First checked migration boundary: dependency analysis, CLI wiring, and new/refactored modules.
+# Other legacy modules are skipped when imported, not claimed as type checked.
+# Expand this list as each module's existing typing debt is resolved.
+[tool.mypy]
+python_version = "3.11"
+files = [
+    "src/autoharness/codemap.py",
+    "src/autoharness/cli.py",
+    "src/autoharness/state_primitives.py",
+    "src/autoharness/memory_store.py",
+    "src/autoharness/agent_tools.py",
+    "src/autoharness/code_references.py",
+    "src/autoharness/sandbox.py",
+    "src/autoharness/probe.py",
+    "src/autoharness/slots.py",
+]
+follow_imports = "skip"
+warn_unused_ignores = true
+check_untyped_defs = true
+
+[tool.vulture]
+paths = ["src/autoharness"]
+min_confidence = 100
+# HTTPRedirectHandler.redirect_request requires this parameter by its API;
+# _NoRedirect intentionally refuses every redirect without reading the URL.
+ignore_names = ["newurl"]

@@ -300,15 +300,15 @@ An agent usually sees a new MCP server only after a restart. The gateway removes
 `.autoharness/gateway.json` and the gateway starts them on the fly. It gives the agent a fixed set
 of meta-tools:
 
-- **`harness_execute(code)` (Code Mode)**: executes JavaScript/TypeScript scripts in an isolated Node.js
-  sandbox with an ambient `mcp` object (`await mcp.<server>.<tool>(args)`). Chains of tool calls, loops,
-  and data aggregation execute in a single round-trip without leaking secrets or blowing the context window
-  with intermediate payloads.
+- **`harness_execute(code)` (Code Mode)**: executes JavaScript in a separate Node.js process with
+  an ambient `mcp` object (`await mcp.<server>.<tool>(args)`) and tool calls forwarded through the gateway.
+  It requires Node.js Permission Model support. The VM context and Permission Model are not an OS
+  security boundary for hostile code; use trusted scripts. Network restrictions depend on the Node.js version.
 - **`harness_search(query)`**: searches active MCP servers and returns compact TypeScript ambient definitions
   (`.d.ts`) describing tool signatures, compressing thousands of schema tokens to ~500 tokens.
 - **`harness_history_search(query, kind)` (Active Context Pruning)**: queries task execution logs (`runs`),
   reviewer answers (`reviews`), and events on disk on demand without loading raw logs into model context.
-- **`harness_memory_search(query, kind, mode)`**: Level 2 hybrid search combining SQLite FTS5 BM25 and LEANN-style selective recomputation vector index (`.autoharness/memory.db`) via Reciprocal Rank Fusion (RRF), achieving semantic concept matching with 97% storage savings and zero runtime dependencies.
+- **`harness_memory_search(query, kind, mode)`**: combines SQLite FTS5 BM25 with word/character n-gram feature hashing via Reciprocal Rank Fusion (RRF). Each document stores a 256-bucket float32 vector (1024 bytes) in `.autoharness/memory.db`; cosine search scans stored candidates. This is lexical similarity with possible hash collisions, not learned semantic embeddings or a LEANN index. There is no measured percentage storage-saving claim. Runtime dependencies are Python standard library only.
 - **`harness_memory_reconcile(prune_orphans, kind)`**: reconciles persistent memory against ground-truth AST symbols and files, detecting orphaned and contradictory records.
 - **`harness_codemap(path, query)`**: compact AST Symbol Map, symbol call graphs, impact analysis, dependency cycle detection, and Anti-Shim sentinel checks without LLM tokens.
 - **`harness_slots(action, target)`**: inspects, exports, and diffs the 8 canonical harness slots (`system_prompt`, `guardrails`, `memory`, `skills`, `tool_guidance`, `scripts`, `subagents`, `middleware`).
@@ -317,7 +317,7 @@ of meta-tools:
 - **`harness_sentinel_verify(test_command, auto_rollback, pre_flight)`**, **`harness_sentinel_snapshot`**, and **`harness_sentinel_rollback`**: self-supervised regression sentinel and rollback guard restoring clean baseline snapshots on test or shim regression.
 - **`harness_compact_session(transcript_path, keep_last, epoch_size)`** and **`harness_session_status`**: dynamic multi-tiered context window compaction (Tier 0/1/2) with full reversible logging.
 - **`harness_swarm_status`**, **`harness_swarm_run`**, and **`harness_swarm_verify`**: multi-agent DAG task scheduling with declarative artifact barriers and strict role isolation.
-- **`harness_drive_status` and `harness_drive_run`**: continuous autonomy self-driving loop for automatic backlog resolution (`followups.json`), safety iteration budgets, and automated regression sentinel rollbacks.
+- **`harness_drive_status` and `harness_drive_run`**: backlog iteration over `followups.json` with budgets. The default executor is unavailable; real execution requires an explicit `task_executor` through the Python API. A followup closes only after workspace changes and a supplied test command passes. Shared transaction snapshots preserve the dirty baseline for rollback.
 - **`harness_permissions_status` and `harness_permissions_enable`**: consequence-aware permissions management.
 - **`harness_tools` and `harness_call(server, tool, arguments)`**: direct schema inspection and classical
   single-tool execution.
@@ -327,20 +327,20 @@ without a restart; in Codex and Gemini CLI the meta-tools are the reliable path.
 `gateway.json` through `git pull` does not start without approval on this machine
 (`autoharness gateway approve`).
 
-## Advanced Scaffolding & Code Intelligence (Google Research Harness² & SOTA)
+## Configuration Inventory & Code Intelligence
 
-AutoHarness integrates key architectural innovations from Google Research's **Harness²** ([arXiv:2610.14224](https://arxiv.org/abs/2610.14224)), **Nomos**, **Skim**, and Consequence-Aware Approval ([arXiv:2610.40753](https://arxiv.org/abs/2610.40753)):
+The following commands expose configuration inventory, experimental candidate scoring, and code analysis. Their execution limits are described below.
 
 ### 1. 8-Slot Modular Harness Scaffolding & Propose–Probe–Compose Loop
-- **Canonical Slots**: Formalizes agent scaffolding into 8 editable, version-controlled slots (`system_prompt`, `guardrails`, `memory`, `skills`, `tool_guidance`, `scripts`, `subagents`, `middleware`).
+- **Canonical Slots**: Groups observed configuration into 8 read-only reporting slots (`system_prompt`, `guardrails`, `memory`, `skills`, `tool_guidance`, `scripts`, `subagents`, `middleware`).
   ```bash
   autoharness slot                      # inspect active slot configuration
   autoharness slot export               # dump structured JSON representation
   autoharness slot diff --target <file> # semantic diff between two harness states
   ```
-- **Propose–Probe–Compose (`probe -k`)**: Evaluates $K$ alternative harness configurations in parallel sandboxes and synthesizes evidence-backed refinements via contrastive execution analysis without ground truth.
+- **Propose–Probe–Compose (`probe -k`)**: Generates candidate configuration deltas. Without a real caller-supplied `runner_fn`, execution reports `unavailable`, retains the baseline, and produces no scores, traces, or artifacts. The Python API can score traces from a supplied runner; this module supplies neither sandbox isolation nor runtime application of proposed deltas.
   ```bash
-  autoharness probe -k 2                # probe candidate harness variants
+  autoharness probe -k 2                # reports unavailable without a real execution runner
   ```
 
 ### 2. AST Anti-Shim & Fake Implementation Sentinel

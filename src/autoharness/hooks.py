@@ -13,9 +13,11 @@ import tomllib
 from pathlib import Path
 
 from autoharness import agents, evidence, lessons, library, recipes, reviewers, text
+from autoharness.agent_tools import _agent_mcp_servers, _agent_skills, _skills_not_installed
+from autoharness.commands.common import cli_ref
 from autoharness.catalog import Catalog
 from autoharness.env import GATEWAY_NAME, HarnessError, Project, Task
-from autoharness.transactions import atomic_write
+from autoharness import transactions
 
 LEVELS = ("light", "full", "reviewed")
 ARGS_FILE = "@"
@@ -58,8 +60,7 @@ PROMPT_KEPT = 20000   # the prompt a session started with: the user's own words,
 def set_session_state(session_id: str, **state) -> None:
     f = session_file(session_id)
     f.parent.mkdir(parents=True, exist_ok=True)
-    from autoharness.transactions import atomic_write
-    atomic_write(f, json.dumps(state, ensure_ascii=False).encode("utf-8"))
+    transactions.atomic_write(f, json.dumps(state, ensure_ascii=False).encode("utf-8"))
 
 
 # commands that change the active task: only the agent session that started it (or claimed it) runs them
@@ -501,48 +502,6 @@ def _earlier_level(project, text: str) -> str | None:
     return found
 
 
-def _agent_skills(project, plugins: bool = True) -> list[Path]:
-    """The SKILL.md files the agent loads on its own: the project's and the user's skills, and its plugins'."""
-    agent = agents.get(project.agent_name)
-    found = [p for d in (agent.skills_path(project.root), agent.user_skills_path()) if d.is_dir()
-             for p in d.glob("*/SKILL.md")]
-    plugin_dir = agent.user_skills_path().parent / "plugins"
-    if plugins and plugin_dir.is_dir():
-        found += [p for p in plugin_dir.rglob("SKILL.md") if p.parent.parent.name == "skills"]
-    return found
-
-
-def _agent_mcp_servers(project) -> list[str]:
-    """All MCP server names known, installed, or built into the agent or project."""
-    servers = set()
-    try:
-        for b in agents.builtin_mcp(project.agent.name):
-            servers.add(b.name)
-    except (OSError, ValueError, agents.AgentError):
-        servers = set()
-    kept_mcp = project.kept().get("mcp", {})
-    if isinstance(kept_mcp, dict):
-        servers.update(kept_mcp.keys())
-    elif isinstance(kept_mcp, (list, set, tuple)):
-        servers.update(kept_mcp)
-    for store in (project.agent.mcp_store(project.root), project.agent.user_mcp_store()):
-        if store is not None and hasattr(store, "names"):
-            try:
-                servers.update(store.names())
-            except (OSError, ValueError, agents.AgentError):
-                continue
-    if project.agent.name == "claude":
-        claude_json = Path.home() / ".claude.json"
-        if claude_json.exists():
-            try:
-                data = json.loads(claude_json.read_text("utf-8") or "{}")
-                if isinstance(data.get("mcpServers"), dict):
-                    servers.update(data["mcpServers"].keys())
-            except (OSError, json.JSONDecodeError, TypeError):
-                return sorted(servers)
-    return sorted(servers)
-
-
 def _routine(project, text: str) -> str | None:
     """Why a task is a routine the agent already knows how to do, or None: a skill it has is named in the task
     text, or this project ran the same task (times and other numbers aside) in light mode before."""
@@ -891,6 +850,192 @@ def _track_hook_tokens(
     return total
 
 
+def _normalize_hook_event(data: dict, project):
+    """Normalize agent protocols before applying the shared event policy."""
+    agy = bool("conversationId" in data or "toolCall" in data or "invocationNum" in data
+               or "terminationReason" in data or "executionNum" in data)
+    if agy:
+        data = _agy_event(data)
+        if data is None:
+            return None
+        if data["cwd"]:   # agy runs hooks in the folder of hooks.json, not the project
+            project = Project(Path(data["cwd"]).resolve(), project.agent_name)
+    event = data.get("hook_event_name") or data.get("event") or "UserPromptSubmit"
+    kimi = bool(project.agent_name == "kimi" or os.environ.get("AUTOHARNESS_AGENT") == "kimi"
+                or ("event" in data and "hook_event_name" not in data and not agy))
+
+    return data, project, event, agy, kimi
+
+
+def _hook_user_prompt(data, project, catalog, sid, state, active, saved_state, foreign, *, agy, kimi):
+    """Record the user's prompt and emit the agent's context response."""
+    if foreign and state != "waived" and saved_state.get("told") != active:
+        ctx = handoff(Task(project, active), sid)
+        set_session_state(sid, state="pending", task_id=active, via="other session", told=active)
+        if kimi:
+            sys.stdout.write(ctx + "\n")
+            return 0
+        out({"injectSteps": [{"ephemeralMessage": ctx}]} if agy else
+            {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}})
+        return 0
+    if active and not foreign and state != "waived":
+        try:
+            lessons.note_user_message(Task(project, active), str(data.get("prompt", "")),
+                                      started_by=saved_state.get("prompt"))
+        except OSError:
+            pass   # a lost note must never block the user's message
+    if active:
+        return 0
+    # with no task open, the latest message is the one that sets the next task, also after a task ended or
+    # was waived: init reads it, and an older one would raise a chore to full for what that one asked
+    if sid:
+        set_session_state(sid, **(saved_state | {"prompt": data.get("prompt", "")[:PROMPT_KEPT]}))
+    if state in ("done", "waived"):
+        return 0
+    if catalog is None:
+        catalog = Catalog.load()
+    ctx = hook_context(catalog, data.get("prompt", ""), sid)
+    if not ctx:
+        return 0
+    if sid:
+        set_session_state(sid, state="pending", prompt=data.get("prompt", "")[:PROMPT_KEPT])
+    if kimi:
+        sys.stdout.write(ctx + "\n")
+        return 0
+    out({"injectSteps": [{"ephemeralMessage": ctx}]} if agy else
+        {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}})
+    return 0
+
+
+def _hook_pre_tool(data, project, sid, state, active, saved_state, task_info, foreign, *, agy, kimi):
+    """Apply shared pre-tool gating and encode denials for the calling agent."""
+    def _deny(reason: str) -> int:
+        if kimi:
+            sys.stderr.write(reason + "\n")
+            return 2
+        out({"decision": "deny", "reason": reason} if agy else
+            {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                    "permissionDecisionReason": reason}})
+        return 0
+    tool, tool_input = data.get("tool_name", ""), data.get("tool_input") or {}
+    if kimi and tool in KIMI_TOOLS:
+        tool = KIMI_TOOLS[tool]
+    if sid and state != "waived" and (times := _repeated(sid, tool, tool_input)) > REPEAT_LIMIT:
+        reason = (f"This is the same {tool} call, unchanged, for the {times}th time in a row: repeating it "
+                  "will not give a different result. Change what you call (the command, its input, the "
+                  "approach); if a tool, input or know-how is missing, `autoharness need <capability> "
+                  "--reason \"<what blocks you>\"`; or stop and ask the user.")
+        return _deny(reason)
+    # the key is never for tools, even in a call that looks like reading autoharness's own files
+    if (reason := _writes_records(tool, tool_input, project.root)) == KEY_DENIED:
+        return _deny(reason)
+    if _is_autoharness_call(tool, tool_input):
+        if foreign and state != "waived" and _autoharness_subcommand(tool, tool_input) in ("init", "teardown"):
+            reason = handoff(Task(project, active), sid)
+            return _deny(reason)
+        if (active and not foreign and state != "waived"
+                and _autoharness_subcommand(tool, tool_input) == "teardown"
+                and (flags := _user_flags(tool, tool_input))
+                and not lessons.user_messages(Task(project, active))):
+            reason = (f"`teardown {' / '.join(flags)}` ends the task on the user's word, and the user has "
+                      "said nothing since this task started: you cannot accept your own result for them. "
+                      "Finish what teardown asks for (its `problems`), or stop and ask the user whether "
+                      "they accept the result as it is; pass their words only after they answer.")
+            return _deny(reason)
+        # a full task ended before its brief is dropped, and starting it again lighter escapes the brief
+        elif (active and not foreign and state != "waived"
+                and _autoharness_subcommand(tool, tool_input) == "teardown"
+                and not {"-h", "--help"} & set(_autoharness_words(tool, tool_input))
+                and (info := Task(project, active).info()).get("mode", "full") != "light"
+                and not info.get("brief") and not lessons.user_messages(Task(project, active))):
+            reason = ("This task has no brief yet, and ending it now drops it: only the user decides that. "
+                      "If the brief is refused, do what its error says (quote the user's constraints or "
+                      "`none`; search for each area and take or create a skill). If you think the task "
+                      "needs no harness, stop and ask the user; `autoharness waive` takes their words.")
+            return _deny(reason)
+        return 0  # the skill and its CLI always pass; only a recorded brief opens the gate
+    if reason := _writes_records(tool, tool_input, project.root):
+        return _deny(reason)
+    if (state == "done" and active and not foreign and GATED_TOOLS.match(tool)
+            and (brief_bounds := (task_info.get("brief") or {}).get("bounds"))):
+        from autoharness import consequence
+        if EDIT_TOOLS.match(tool):
+            bound_targets = _path_values(tool_input)
+        elif tool in ("Bash", "PowerShell"):
+            bound_targets = _extract_shell_write_targets(str(tool_input.get("command", "")), bash=tool == "Bash")
+        else:
+            bound_targets = []
+        action_desc = (
+            f"{tool} {tool_input.get('command', '')}".strip()
+            if tool in ("Bash", "PowerShell")
+            else tool
+        )
+        tokens_used = _track_hook_tokens(data, sid, active, saved_state, task_info, tool_input=tool_input)
+        checks = bound_targets or [None]
+        for b_target in checks:
+            bres = consequence.check_autonomy_bounds(
+                project.root,
+                target=b_target,
+                bounds=brief_bounds,
+                tokens_used=tokens_used,
+                action_type=action_desc,
+            )
+            if not bres.get("within_bounds", True):
+                return _deny("Bounded autonomy limit: " + "; ".join(bres.get("violations", [])))
+    if _is_recovery_call(tool, tool_input):
+        if (active and not foreign and (brief_bounds := (task_info.get("brief") or {}).get("bounds"))
+                and tool in ("Bash", "PowerShell")):
+            rec_targets = _extract_shell_write_targets(str(tool_input.get("command", "")), bash=tool == "Bash")
+            if rec_targets:
+                from autoharness import consequence
+                for b_target in rec_targets:
+                    bres = consequence.check_autonomy_bounds(project.root, target=b_target, bounds=brief_bounds)
+                    if not bres.get("within_bounds", True):
+                        return _deny("Bounded autonomy limit: " + "; ".join(bres.get("violations", [])))
+        return 0
+    server_name = None
+    if (server := MCP_TOOL.match(tool)) and server[1] != GATEWAY_NAME:
+        server_name = server[1]
+    elif tool == "call_mcp_tool" and isinstance(tool_input, dict) and tool_input.get("ServerName"):
+        server_name = tool_input["ServerName"]
+    elif tool.startswith("mcp_") and not tool.startswith("mcp__"):
+        parts = tool.split("_")
+        if len(parts) >= 3:
+            server_name = parts[1]
+    if active and not foreign and server_name and server_name != GATEWAY_NAME:
+        from autoharness.gateway import note_call
+        note_call(project.root, server_name)   # the gateway counts its own servers' calls
+    if (state == "done" and active and not foreign and task_info.get("mode", "full") != "light"
+            and task_info.get("brief") and GATED_TOOLS.match(tool) and not MCP_TOOL.match(tool)):
+        if (missing := cli_ref("_skills_not_installed", _skills_not_installed)(
+                project, Task(project, active), templates=False)):
+            reason = ("Install what the brief covers its areas with before doing the work, so the work is done "
+                      "with it, not around it: " + "; ".join(missing) + ". Reading files stays open.")
+            return _deny(reason)
+    if (state == "done" and active and not foreign and EDIT_TOOLS.match(tool)
+            and (reason := _unchecked_edits(sid, active, task_info))):
+        return _deny(reason)
+    if state == "pending" and GATED_TOOLS.match(tool):
+        if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+            paths = [Path(v) for v in _path_values(tool_input)]
+            if paths and all(_is_args_file(p) or _is_openspec_file(p) for p in paths):
+                return 0
+        reason = handoff(Task(project, active), sid) if foreign else (
+            "autoharness first: invoke the `autoharness` skill, run `autoharness init`, review the skills and "
+            "MCP servers it discovers, and record `autoharness brief ...` before using " + tool + ". "
+            "An autoharness command passes only on its own: `cd <dir> &&` (or `;`) before it is fine, "
+            "and at the end `2>&1` and read-only filters (`| head`, `| tail`, `| jq`, `| grep`, "
+            "`| Select-Object -First N`, `| Out-String`, `| ConvertFrom-Json`); outside quotes no other "
+            "`;`, `|`, `&&`, `#`, redirection or brackets; `$(...)` and backticks only inside single "
+            "quotes; `\\\"` only in Bash. Long texts go in on stdin: `autoharness brief --args-file - "
+            "<<'EOF'` + JSON + `EOF` in Bash, or `@'` + JSON + `'@ | autoharness brief --args-file -` in "
+            "PowerShell. "
+            "Reading files is still allowed. If the user explicitly said not to use it, run "
+            f"`autoharness waive {sid} --reason \"<their words>\"` and tell the user.")
+        return _deny(reason)
+    return 0
+
+
 def cmd_hook(args, project, catalog=None):
     """Claude Code hook for UserPromptSubmit, PreToolUse and Stop: make every real task go through autoharness.
     Antigravity CLI calls it for PreInvocation, PreToolUse and Stop, translated by `_agy_event`.
@@ -902,27 +1047,11 @@ def cmd_hook(args, project, catalog=None):
     internal failure lets the call through (for agy too: it reads empty output as no decision, `{}` as deny).
     """
     try:
-        data = json.loads(_read_stdin_utf8() or "{}")
-        agy = bool("conversationId" in data or "toolCall" in data or "invocationNum" in data
-                   or "terminationReason" in data or "executionNum" in data)
-        if agy:
-            data = _agy_event(data)
-            if data is None:
-                return 0
-            if data["cwd"]:   # agy runs hooks in the folder of hooks.json, not the project
-                project = Project(Path(data["cwd"]).resolve(), project.agent_name)
-        event = data.get("hook_event_name") or data.get("event") or "UserPromptSubmit"
-        kimi = bool(project.agent_name == "kimi" or os.environ.get("AUTOHARNESS_AGENT") == "kimi"
-                    or ("event" in data and "hook_event_name" not in data and not agy))
-
-        def _deny(reason: str) -> int:
-            if kimi:
-                sys.stderr.write(reason + "\n")
-                return 2
-            out({"decision": "deny", "reason": reason} if agy else
-                {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                        "permissionDecisionReason": reason}})
+        normalized = _normalize_hook_event(json.loads(_read_stdin_utf8() or "{}"), project)
+        if normalized is None:
             return 0
+        data, project, event, agy, kimi = normalized
+
         sid = str(data.get("session_id") or "")
         saved_state = session_state(sid) if sid else {}
         state = saved_state.get("state")
@@ -969,159 +1098,11 @@ def cmd_hook(args, project, catalog=None):
         if event == "Stop":
             return _stop_gate(data, sid, state, active, task_info, project=project, agy=agy, kimi=kimi)
         if event == "UserPromptSubmit":
-            if foreign and state != "waived" and saved_state.get("told") != active:
-                ctx = handoff(Task(project, active), sid)
-                set_session_state(sid, state="pending", task_id=active, via="other session", told=active)
-                if kimi:
-                    sys.stdout.write(ctx + "\n")
-                    return 0
-                out({"injectSteps": [{"ephemeralMessage": ctx}]} if agy else
-                    {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}})
-                return 0
-            if active and not foreign and state != "waived":
-                try:
-                    lessons.note_user_message(Task(project, active), str(data.get("prompt", "")),
-                                              started_by=saved_state.get("prompt"))
-                except OSError:
-                    pass   # a lost note must never block the user's message
-            if active:
-                return 0
-            # with no task open, the latest message is the one that sets the next task, also after a task ended or
-            # was waived: init reads it, and an older one would raise a chore to full for what that one asked
-            if sid:
-                set_session_state(sid, **(saved_state | {"prompt": data.get("prompt", "")[:PROMPT_KEPT]}))
-            if state in ("done", "waived"):
-                return 0
-            if catalog is None:
-                catalog = Catalog.load()
-            ctx = hook_context(catalog, data.get("prompt", ""), sid)
-            if not ctx:
-                return 0
-            if sid:
-                set_session_state(sid, state="pending", prompt=data.get("prompt", "")[:PROMPT_KEPT])
-            if kimi:
-                sys.stdout.write(ctx + "\n")
-                return 0
-            out({"injectSteps": [{"ephemeralMessage": ctx}]} if agy else
-                {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}})
-            return 0
+            return _hook_user_prompt(data, project, catalog, sid, state, active, saved_state, foreign,
+                                     agy=agy, kimi=kimi)
         if event == "PreToolUse":
-            tool, tool_input = data.get("tool_name", ""), data.get("tool_input") or {}
-            if kimi and tool in KIMI_TOOLS:
-                tool = KIMI_TOOLS[tool]
-            if sid and state != "waived" and (times := _repeated(sid, tool, tool_input)) > REPEAT_LIMIT:
-                reason = (f"This is the same {tool} call, unchanged, for the {times}th time in a row: repeating it "
-                          "will not give a different result. Change what you call (the command, its input, the "
-                          "approach); if a tool, input or know-how is missing, `autoharness need <capability> "
-                          "--reason \"<what blocks you>\"`; or stop and ask the user.")
-                return _deny(reason)
-            # the key is never for tools, even in a call that looks like reading autoharness's own files
-            if (reason := _writes_records(tool, tool_input, project.root)) == KEY_DENIED:
-                return _deny(reason)
-            if _is_autoharness_call(tool, tool_input):
-                if foreign and state != "waived" and _autoharness_subcommand(tool, tool_input) in ("init", "teardown"):
-                    reason = handoff(Task(project, active), sid)
-                    return _deny(reason)
-                if (active and not foreign and state != "waived"
-                        and _autoharness_subcommand(tool, tool_input) == "teardown"
-                        and (flags := _user_flags(tool, tool_input))
-                        and not lessons.user_messages(Task(project, active))):
-                    reason = (f"`teardown {' / '.join(flags)}` ends the task on the user's word, and the user has "
-                              "said nothing since this task started: you cannot accept your own result for them. "
-                              "Finish what teardown asks for (its `problems`), or stop and ask the user whether "
-                              "they accept the result as it is; pass their words only after they answer.")
-                    return _deny(reason)
-                # a full task ended before its brief is dropped, and starting it again lighter escapes the brief
-                elif (active and not foreign and state != "waived"
-                        and _autoharness_subcommand(tool, tool_input) == "teardown"
-                        and not {"-h", "--help"} & set(_autoharness_words(tool, tool_input))
-                        and (info := Task(project, active).info()).get("mode", "full") != "light"
-                        and not info.get("brief") and not lessons.user_messages(Task(project, active))):
-                    reason = ("This task has no brief yet, and ending it now drops it: only the user decides that. "
-                              "If the brief is refused, do what its error says (quote the user's constraints or "
-                              "`none`; search for each area and take or create a skill). If you think the task "
-                              "needs no harness, stop and ask the user; `autoharness waive` takes their words.")
-                    return _deny(reason)
-                return 0  # the skill and its CLI always pass; only a recorded brief opens the gate
-            if reason := _writes_records(tool, tool_input, project.root):
-                return _deny(reason)
-            if (state == "done" and active and not foreign and GATED_TOOLS.match(tool)
-                    and (brief_bounds := (task_info.get("brief") or {}).get("bounds"))):
-                from autoharness import consequence
-                if EDIT_TOOLS.match(tool):
-                    bound_targets = _path_values(tool_input)
-                elif tool in ("Bash", "PowerShell"):
-                    bound_targets = _extract_shell_write_targets(str(tool_input.get("command", "")), bash=tool == "Bash")
-                else:
-                    bound_targets = []
-                action_desc = (
-                    f"{tool} {tool_input.get('command', '')}".strip()
-                    if tool in ("Bash", "PowerShell")
-                    else tool
-                )
-                tokens_used = _track_hook_tokens(data, sid, active, saved_state, task_info, tool_input=tool_input)
-                checks = bound_targets or [None]
-                for b_target in checks:
-                    bres = consequence.check_autonomy_bounds(
-                        project.root,
-                        target=b_target,
-                        bounds=brief_bounds,
-                        tokens_used=tokens_used,
-                        action_type=action_desc,
-                    )
-                    if not bres.get("within_bounds", True):
-                        return _deny("Bounded autonomy limit: " + "; ".join(bres.get("violations", [])))
-            if _is_recovery_call(tool, tool_input):
-                if (active and not foreign and (brief_bounds := (task_info.get("brief") or {}).get("bounds"))
-                        and tool in ("Bash", "PowerShell")):
-                    rec_targets = _extract_shell_write_targets(str(tool_input.get("command", "")), bash=tool == "Bash")
-                    if rec_targets:
-                        from autoharness import consequence
-                        for b_target in rec_targets:
-                            bres = consequence.check_autonomy_bounds(project.root, target=b_target, bounds=brief_bounds)
-                            if not bres.get("within_bounds", True):
-                                return _deny("Bounded autonomy limit: " + "; ".join(bres.get("violations", [])))
-                return 0
-            server_name = None
-            if (server := MCP_TOOL.match(tool)) and server[1] != GATEWAY_NAME:
-                server_name = server[1]
-            elif tool == "call_mcp_tool" and isinstance(tool_input, dict) and tool_input.get("ServerName"):
-                server_name = tool_input["ServerName"]
-            elif tool.startswith("mcp_") and not tool.startswith("mcp__"):
-                parts = tool.split("_")
-                if len(parts) >= 3:
-                    server_name = parts[1]
-            if active and not foreign and server_name and server_name != GATEWAY_NAME:
-                from autoharness.gateway import note_call
-                note_call(project.root, server_name)   # the gateway counts its own servers' calls
-            if (state == "done" and active and not foreign and task_info.get("mode", "full") != "light"
-                    and task_info.get("brief") and GATED_TOOLS.match(tool) and not MCP_TOOL.match(tool)):
-                from autoharness.cli import _skills_not_installed
-                if (missing := _skills_not_installed(project, Task(project, active), templates=False)):
-                    reason = ("Install what the brief covers its areas with before doing the work, so the work is done "
-                              "with it, not around it: " + "; ".join(missing) + ". Reading files stays open.")
-                    return _deny(reason)
-            if (state == "done" and active and not foreign and EDIT_TOOLS.match(tool)
-                    and (reason := _unchecked_edits(sid, active, task_info))):
-                return _deny(reason)
-            if state == "pending" and GATED_TOOLS.match(tool):
-                if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
-                    paths = [Path(v) for v in _path_values(tool_input)]
-                    if paths and all(_is_args_file(p) or _is_openspec_file(p) for p in paths):
-                        return 0
-                reason = handoff(Task(project, active), sid) if foreign else (
-                    "autoharness first: invoke the `autoharness` skill, run `autoharness init`, review the skills and "
-                    "MCP servers it discovers, and record `autoharness brief ...` before using " + tool + ". "
-                    "An autoharness command passes only on its own: `cd <dir> &&` (or `;`) before it is fine, "
-                    "and at the end `2>&1` and read-only filters (`| head`, `| tail`, `| jq`, `| grep`, "
-                    "`| Select-Object -First N`, `| Out-String`, `| ConvertFrom-Json`); outside quotes no other "
-                    "`;`, `|`, `&&`, `#`, redirection or brackets; `$(...)` and backticks only inside single "
-                    "quotes; `\\\"` only in Bash. Long texts go in on stdin: `autoharness brief --args-file - "
-                    "<<'EOF'` + JSON + `EOF` in Bash, or `@'` + JSON + `'@ | autoharness brief --args-file -` in "
-                    "PowerShell. "
-                    "Reading files is still allowed. If the user explicitly said not to use it, run "
-                    f"`autoharness waive {sid} --reason \"<their words>\"` and tell the user.")
-                return _deny(reason)
+            return _hook_pre_tool(data, project, sid, state, active, saved_state, task_info, foreign,
+                                  agy=agy, kimi=kimi)
         return 0
     except Exception:  # noqa: BLE001 - a hook must not break the session
         return 0
@@ -1317,7 +1298,7 @@ def install_hook(settings: Path, remove: bool = False) -> str:
             del hooks[event]
     if not changed:
         return "not_installed" if remove else "already_installed"
-    atomic_write(settings, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    transactions.atomic_write(settings, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
     return "removed" if remove else "installed"
 
 
@@ -1342,8 +1323,7 @@ def install_agy_hook(hooks_file: Path, remove: bool = False) -> str:
         return "already_installed"
     else:
         data["autoharness"] = wanted
-    hooks_file.parent.mkdir(parents=True, exist_ok=True)
-    hooks_file.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", "utf-8")
+    transactions.atomic_write(hooks_file, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
     return "removed" if remove else "installed"
 
 
@@ -1467,7 +1447,7 @@ def install_zcode_hook(settings: Path, remove: bool = False) -> str:
         has_other_hooks = any(isinstance(v, list) and bool(v) for k, v in target.items() if k != "enabled")
         if not has_other_hooks:
             hooks["enabled"] = False
-    atomic_write(settings, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    transactions.atomic_write(settings, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
     return "removed" if remove else "installed"
 
 

@@ -17,9 +17,10 @@ import re
 import subprocess
 import tempfile
 import threading
+import uuid
 from typing import Any
 
-from autoharness import codemap, evidence
+from autoharness import codemap, evidence, transactions
 from autoharness.env import HarnessError
 
 SENTINEL_STATE_FILE = "sentinel.json"
@@ -69,8 +70,8 @@ def _iter_project_files(
                     candidate = resolved / raw
                     if candidate.is_file() and not candidate.is_symlink():
                         files.append(candidate)
-                        if len(files) >= max_files:
-                            break
+                        if len(files) > max_files:
+                            raise HarnessError('snapshot file limit exceeded; refusing an incomplete baseline')
                 return sorted(files, key=lambda p: p.relative_to(resolved).as_posix())
         except (OSError, subprocess.SubprocessError):
             pass
@@ -90,8 +91,8 @@ def _iter_project_files(
             f_path = Path(dirpath) / fn
             if not f_path.is_symlink():
                 files.append(f_path)
-                if len(files) >= max_files:
-                    return files
+                if len(files) > max_files:
+                    raise HarnessError('snapshot file limit exceeded; refusing an incomplete baseline')
     return files
 
 
@@ -107,7 +108,8 @@ def _run_git(cmd: list[str], cwd: Path) -> tuple[int, str]:
             capture_output=True,
             text=True,
             errors="replace",
-            check=False
+            check=False,
+            timeout=15,
         )
         return proc.returncode, proc.stdout.strip()
     except (OSError, subprocess.SubprocessError) as e:
@@ -140,13 +142,13 @@ def compute_tree_state(project_root: Path, base_sha: str = "") -> str:
 
 def capture_snapshot(project_root: Path, label: str = "") -> dict[str, Any]:
     """Capture snapshot of current repository state for safe rollback."""
-    with _lock:
+    with _lock, transactions.locked(project_root):
         base_dir = project_root / ".autoharness" / SNAPSHOTS_DIR
         base_dir.mkdir(parents=True, exist_ok=True)
 
         now_str = _get_utc_now()
         ts_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
-        snapshot_id = f"snap-{ts_id}"
+        snapshot_id = f"snap-{ts_id}-{uuid.uuid4().hex}"
 
         # Git HEAD
         _, head_sha = _run_git(["rev-parse", "HEAD"], project_root)
@@ -167,25 +169,19 @@ def capture_snapshot(project_root: Path, label: str = "") -> dict[str, Any]:
 
         tree_hash = compute_tree_state(project_root, head_sha)
 
-        all_files: dict[str, str] = {}
-        backup_dir = base_dir / f"{snapshot_id}_backup"
-        backup_dir.mkdir(parents=True, exist_ok=True)
         resolved_root = project_root.resolve()
-        for f_path in _iter_project_files(resolved_root):
-            try:
-                st = f_path.stat()
-                rel = f_path.relative_to(resolved_root).as_posix()
-                if st.st_size < 10_000_000:
-                    content = f_path.read_bytes()
-                    all_files[rel] = hashlib.sha256(content).hexdigest()
-                    if st.st_size < 2_000_000:
-                        b_file = backup_dir / rel
-                        b_file.parent.mkdir(parents=True, exist_ok=True)
-                        b_file.write_bytes(content)
-                else:
-                    all_files[rel] = f"large:{st.st_size}"
-            except OSError:
-                continue
+        paths = _iter_project_files(resolved_root)
+        rewind_paths = [p for p in paths if p.stat().st_size < 10_000_000]
+        rewind = transactions.snapshot_files(resolved_root, rewind_paths, label=label)
+        all_files: dict[str, str] = {}
+        for p in paths:
+            rel = p.relative_to(resolved_root).as_posix()
+            st = p.stat()
+            if st.st_size < 10_000_000:
+                with p.open("rb") as fh:
+                    all_files[rel] = hashlib.file_digest(fh, "sha256").hexdigest()
+            else:
+                all_files[rel] = f"large:{st.st_size}"
 
         snapshot_data = {
             "id": snapshot_id,
@@ -196,6 +192,7 @@ def capture_snapshot(project_root: Path, label: str = "") -> dict[str, Any]:
             "modified_files": modified,
             "untracked_files": untracked,
             "all_files": all_files,
+            "rewind_id": rewind["id"],
         }
 
         # Atomically write snapshot file
@@ -235,12 +232,14 @@ def capture_snapshot(project_root: Path, label: str = "") -> dict[str, Any]:
 
 def rollback_to_snapshot(project_root: Path, snapshot_id: str | None = None) -> dict[str, Any]:
     """Roll back working directory to specified or latest snapshot."""
-    with _lock:
+    with _lock, transactions.locked(project_root):
         now_str = _get_utc_now()
         base_dir = project_root / ".autoharness" / SNAPSHOTS_DIR
 
         target_snap: dict[str, Any] | None = None
         if snapshot_id:
+            if Path(snapshot_id).name != snapshot_id or "/" in snapshot_id or "\\" in snapshot_id:
+                raise HarnessError("invalid snapshot id")
             snap_file = base_dir / f"{snapshot_id}.json"
             if snap_file.is_file():
                 try:
@@ -273,42 +272,20 @@ def rollback_to_snapshot(project_root: Path, snapshot_id: str | None = None) -> 
         restored_files: list[str] = []
         removed_files: list[str] = []
 
-        # 1. Restore tracked modifications via git
-        ret, _ = _run_git(["restore", "."], project_root)
-        if ret == 0:
-            restored_files.append("tracked modifications reverted via git restore")
-
-        # 2. Clean untracked files not in baseline
-        snap_all = target_snap.get("all_files", {})
+        # Old metadata-only snapshots cannot safely restore every baseline file.
+        if not target_snap.get("rewind_id"):
+            return {"status": "error", "error": "Legacy snapshot has no transactional backup; capture a new baseline."}
         resolved_root = project_root.resolve()
-        for f_path in _iter_project_files(resolved_root):
-            try:
-                rel = f_path.relative_to(resolved_root).as_posix()
-                if rel not in snap_all:
-                    f_path.unlink()
-                    removed_files.append(rel)
-            except OSError:
-                continue
-
-        # 3. Restore any modified files from backup
-        snap_id = target_snap.get("id")
-        b_dir = base_dir / f"{snap_id}_backup"
-        if b_dir.is_dir():
-            for root_dir, dirs, files in os.walk(b_dir):
-                for f in files:
-                    b_path = Path(root_dir) / f
-                    try:
-                        rel = b_path.relative_to(b_dir).as_posix()
-                        dest = project_root / rel
-                        if b_path.stat().st_size < 2_000_000:
-                            content = b_path.read_bytes()
-                            if not dest.is_file() or hashlib.sha256(dest.read_bytes()).hexdigest() != snap_all.get(rel):
-                                dest.parent.mkdir(parents=True, exist_ok=True)
-                                dest.write_bytes(content)
-                                if rel not in restored_files:
-                                    restored_files.append(rel)
-                    except OSError:
-                        pass
+        snap_all = target_snap.get("all_files", {})
+        extras = [p for p in _iter_project_files(resolved_root)
+                  if p.relative_to(resolved_root).as_posix() not in snap_all]
+        # Validate all deletions before restoring anything, and never follow a link.
+        extras = [transactions._target(resolved_root, p.relative_to(resolved_root).as_posix()) for p in extras]
+        restored = transactions.rewind_snapshot(resolved_root, target_snap["rewind_id"])
+        restored_files.extend(restored["restored"])
+        for path in extras:
+            path.unlink()
+            removed_files.append(path.relative_to(resolved_root).as_posix())
 
         current_tree = compute_tree_state(project_root, target_snap.get("head_sha", "HEAD"))
         matched_tree = (current_tree == target_snap.get("tree_state"))
@@ -429,7 +406,7 @@ def run_sentinel_verification(
     }
 
     # Record last run in sentinel state
-    with _lock:
+    with _lock, transactions.locked(project_root):
         state_file = project_root / ".autoharness" / SENTINEL_STATE_FILE
         if state_file.parent.is_dir():
             try:
@@ -601,7 +578,7 @@ def record_tdd_red_phase(
     }
 
     # Persist TDD state
-    with _lock:
+    with _lock, transactions.locked(project_root):
         state_dir = project_root / ".autoharness"
         state_dir.mkdir(parents=True, exist_ok=True)
         tdd_file = state_dir / SENTINEL_TDD_FILE
@@ -703,7 +680,7 @@ def verify_tdd_green_phase(
     tdd_data["green_timestamp"] = now_str
     tdd_data["status"] = "completed"
 
-    with _lock:
+    with _lock, transactions.locked(project_root):
         state_dir = project_root / ".autoharness"
         t_fd, tdd_tmp = tempfile.mkstemp(dir=state_dir, prefix="tdd-", suffix=".tmp")
         try:

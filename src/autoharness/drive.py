@@ -5,7 +5,7 @@ Provides:
   - Outer control loop over open backlog items in .autoharness/followups.json.
   - Priority queue scheduling with configurable iteration budgets (max_tasks).
   - Regression sentinel: pre-flight and post-flight test suite verification.
-  - Automatic safety rollback (git restore / clean) on test failures or errors.
+  - Automatic safety rollback from captured file snapshots on test failures or errors.
   - Crash-proof state persistence in .autoharness/drive_state.json.
   - Integration with AutoHarness CLI and Gateway MCP server.
 """
@@ -206,51 +206,19 @@ def run_regression_sentinel(
         return SentinelResult(False, msg, {"is_harness_fault": True, "fault_type": "harness_execution", "summary": msg})
 
 
-def rollback_changes(project_root: Path) -> tuple[bool, str]:
-    """Revert uncommitted modifications and remove untracked files to restore clean working tree."""
+def rollback_changes(project_root: Path, snapshot_id: str | None = None) -> tuple[bool, str]:
+    """Restore only a captured baseline, preserving pre-existing user changes."""
+    from autoharness import sentinel
     try:
-        res_restore = subprocess.run(
-            ["git", "restore", "."],
-            cwd=project_root,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
-        )
-        res_clean = subprocess.run(
-            ["git", "clean", "-fd"],
-            cwd=project_root,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
-        )
-        if res_restore.returncode != 0:
-            return False, res_restore.stderr.strip()
-        if res_clean.returncode != 0:
-            return False, res_clean.stderr.strip()
-        return True, "Rollback successful: git working tree restored and cleaned."
-    except (subprocess.SubprocessError, OSError) as e:
-        return False, f"Rollback failed: {e}"
+        result = sentinel.rollback_to_snapshot(project_root, snapshot_id)
+        return result["status"] == "ok", json.dumps(result, ensure_ascii=False)
+    except (OSError, ValueError, HarnessError) as exc:
+        return False, f"Rollback failed: {exc}"
 
 
 def default_backlog_executor(item: dict[str, Any], project_root: Path) -> tuple[bool, str]:
-    """Default executor for backlog items: plans and executes multi-agent swarm workflow."""
-    from autoharness import swarm
-    fid = item.get("id")
-    ftext = item.get("text", "")
-    plan_title = f"Autonomy Followup #{fid}: {ftext[:60]}"
-    tasks = [
-        {"id": "research", "name": f"Analyze #{fid}", "role": "researcher"},
-        {"id": "implement", "name": f"Implement #{fid}", "role": "coder", "depends_on": ["research"]},
-        {"id": "verify", "name": f"Verify #{fid}", "role": "verifier", "depends_on": ["implement"]},
-    ]
-    plan = swarm.create_sample_swarm_plan(plan_title, tasks=tasks)
-    swarm.save_swarm_plan(plan, project_root)
-    executed = swarm.execute_swarm_plan(plan, project_root, max_parallel=2)
-    if executed.status == "completed":
-        return True, f"Swarm plan {executed.id} completed successfully"
-    return False, f"Swarm plan {executed.id} failed with status {executed.status}"
+    """Fail closed until the caller supplies a real task executor."""
+    return False, "No backlog executor configured; supply task_executor with a real agent or command."
 
 
 def run_drive_loop(
@@ -320,6 +288,9 @@ def run_drive_loop(
         state["current_task"] = item
         save_drive_state(project_root, state)
 
+        from autoharness import sentinel
+        baseline = sentinel.capture_snapshot(project_root, label=f"drive-{fid}")
+
         # 1. Execute task
         task_passed = False
         task_log = ""
@@ -335,6 +306,13 @@ def run_drive_loop(
             except Exception as e:
                 task_passed = False
                 task_log = f"Default executor exception: {e}"
+
+        if task_passed and sentinel.compute_tree_state(project_root) == baseline["tree_state"]:
+            task_passed = False
+            task_log = "Executor produced no workspace changes; followup remains open."
+        if task_passed and not test_command:
+            task_passed = False
+            task_log = "A test_command is required before a followup can be closed."
 
         # 2. Sentinel post-flight regression verification
         regression_passed = True
@@ -352,7 +330,7 @@ def run_drive_loop(
                     task_id=session_id,
                 )
             except (HarnessError, KeyError, ValueError) as e:
-                rollback_ok, rollback_msg = rollback_changes(project_root)
+                rollback_ok, rollback_msg = rollback_changes(project_root, baseline["id"])
                 record = {
                     "id": fid,
                     "text": ftext,
@@ -380,7 +358,7 @@ def run_drive_loop(
             processed_count += 1
         else:
             # Failure detected: trigger rollback
-            rollback_ok, rollback_msg = rollback_changes(project_root)
+            rollback_ok, rollback_msg = rollback_changes(project_root, baseline["id"])
             fail_reason = task_log if not task_passed else f"Regression check failed: {regression_log}"
             classification = getattr(regression_passed, "classification", {})
             if not classification and isinstance(regression_log, str):
@@ -452,7 +430,10 @@ class CheckpointStore:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA journal_mode = WAL")
+        return conn
 
     def _init_schema(self) -> None:
         with closing(self._connect()) as conn:

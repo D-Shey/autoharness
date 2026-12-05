@@ -26,14 +26,15 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from autoharness.state_primitives import home
+
 
 def digest(config: dict) -> str:
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _file(name: str) -> Path:
-    from autoharness import recipes  # lazy: recipes imports env, which imports this
-    return recipes.home() / name
+    return home() / name
 
 
 GATEWAY = "gateway-approved.json"

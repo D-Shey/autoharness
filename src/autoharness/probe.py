@@ -1,20 +1,15 @@
-"""Propose–Probe–Compose Contrastive Harness Loop based on Google Research Harness² (arXiv:2610.14224).
+"""Experimental candidate proposals and scoring of caller-supplied execution traces.
 
-Implements task-level recursion without ground truth:
-  1. Propose - Generate K candidate modifications to the 8-slot harness.
-  2. Probe   - Evaluate candidate trajectories in sandbox execution.
-  3. Compose - Contrastive trace verification comparing behavioral errors, loops,
-               and invariant milestones to synthesize the winning harness configuration.
+No executor or isolation is provided here. Candidate deltas are proposals only.
 """
 from __future__ import annotations
 
 import copy
 import json
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
 from typing import Any, Callable
 
-from autoharness.slots import CANONICAL_SLOTS, diff_harness_slots
+from autoharness.slots import CANONICAL_SLOTS
 
 
 @dataclass
@@ -24,7 +19,7 @@ class ProbeTrajectory:
     steps_count: int = 0
     tool_errors: int = 0
     loops_detected: int = 0
-    verification_passed: bool = True
+    verification_passed: bool = False
     token_cost_estimate: int = 0
     artifacts: list[str] = field(default_factory=list)
     contrast_score: float = 0.0
@@ -119,40 +114,18 @@ def probe_variants(
     variants: list[dict[str, Any]],
     runner_fn: Callable[[dict[str, Any]], ProbeTrajectory] | None = None,
 ) -> list[ProbeTrajectory]:
-    """Probe candidate harness variants in isolated sandboxes to record behavioral execution traces."""
-    trajectories: list[ProbeTrajectory] = []
-
-    for idx, v in enumerate(variants):
-        if runner_fn is not None:
-            traj = runner_fn(v)
-        else:
-            # Deterministic standard probe evaluation
-            # Variants with strict guardrails or token frugality systematically score higher
-            delta = v.get("slots_delta", {})
-            has_strict = "guardrails" in delta
-            has_ast = "ast_callgraph_first" in str(delta)
-            
-            tool_errors = 0 if has_strict else 1
-            loops = 0
-            steps = 4 if has_ast else 6
-            verified = True
-            artifacts = ["codemap.json", "diff.patch"]
-
-            traj = ProbeTrajectory(
-                variant_id=v["id"],
-                name=v["name"],
-                steps_count=steps,
-                tool_errors=tool_errors,
-                loops_detected=loops,
-                verification_passed=verified,
-                token_cost_estimate=steps * 350,
-                artifacts=artifacts,
-                notes=v.get("hypothesis", ""),
-            )
-
-        traj.contrast_score = calculate_contrast_score(traj)
-        trajectories.append(traj)
-
+    """Score real traces supplied by the caller; without a runner no traces exist."""
+    if runner_fn is None:
+        return []
+    trajectories = []
+    for variant in variants:
+        trajectory = runner_fn(variant)
+        if not isinstance(trajectory, ProbeTrajectory):
+            raise TypeError("runner_fn must return ProbeTrajectory")
+        if trajectory.variant_id != variant["id"]:
+            raise ValueError("runner trace variant_id does not match candidate")
+        trajectory.contrast_score = calculate_contrast_score(trajectory)
+        trajectories.append(trajectory)
     return trajectories
 
 
@@ -166,9 +139,9 @@ def compose_winning_harness(
         return {
             "winner_id": "baseline",
             "winner_name": "Baseline",
-            "winner_score": 50.0,
+            "winner_score": None,
             "composed_slots": baseline_slots,
-            "contrastive_justification": "No probe trajectories provided; retained baseline harness.",
+            "contrastive_justification": "No execution traces available; retained baseline. Supply a real runner_fn to evaluate candidates.",
             "trajectories": [],
         }
 
@@ -224,6 +197,7 @@ def run_propose_probe_compose(
     trajectories = probe_variants(variants, runner_fn=runner_fn)
     composed_result = compose_winning_harness(trajectories, baseline_slots, variants)
     return {
+        "status": "ok" if trajectories else "unavailable",
         "task_prompt": task_prompt,
         "k": k,
         "variants_count": len(variants),
@@ -239,13 +213,15 @@ def format_probe_report(probe_result: dict[str, Any]) -> str:
     trajectories = composed.get("trajectories", [])
 
     lines = [
-        "# Propose–Probe–Compose Contrastive Report (Google Research Harness² Model)",
+        "# Propose–Probe–Compose Contrastive Report",
         "",
         "## Summary",
+        f"- Execution status: {probe_result.get('status', 'unknown')}",
+        "- Candidate deltas are proposals; this report does not apply runtime settings.",
         f"- Target Task: `{task}`",
         f"- Probed Candidates: K = {k}",
         f"- Winning Variant: `{composed.get('winner_name')}` (`{composed.get('winner_id')}`)",
-        f"- Winning Contrast Score: `{composed.get('winner_score')}/100`",
+        f"- Winning Contrast Score: {composed.get('winner_score') if composed.get('winner_score') is not None else 'unavailable'}",
         "",
         "## Behavioral Contrasts Matrix",
         "| Variant ID | Name | Tool Errors | Loops | Verified | Steps | Contrast Score |",

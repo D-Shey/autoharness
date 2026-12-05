@@ -10,17 +10,13 @@ A recipe pins what was installed and also keeps the registry queries that found 
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 from pathlib import Path
 
 from autoharness.env import Task
+from autoharness.state_primitives import home
 from autoharness.text import stems as _tokens
-
-
-def home() -> Path:
-    return Path(os.environ.get("AUTOHARNESS_HOME", Path.home() / ".autoharness"))
 
 
 def recipes_dir() -> Path:

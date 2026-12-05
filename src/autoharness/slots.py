@@ -1,15 +1,4 @@
-"""8-Slot Modular Harness Scaffolding based on Google Research Harness² (arXiv:2610.14224).
-
-Defines the canonical 8 editable slots of an agent execution harness:
-  1. system_prompt - Core role, character behavior, and primary reasoning format.
-  2. guardrails   - Safety boundaries, AST code invariants, and execution constraints.
-  3. memory       - Short-term/long-term context structures, rulings, and lessons.
-  4. skills       - Reusable procedural functions and modular agent skill libraries.
-  5. tool_guidance- Specific instructions and bounds for calling external tools and APIs.
-  6. scripts      - Executable snippets, recipes, and automation routines.
-  7. subagents    - Topologies and delegation rules for secondary specialized agents.
-  8. middleware   - Interceptors, pre-tool hooks, and input/output transformers.
-"""
+"""Read-only inventory of harness configuration grouped into eight reporting slots."""
 from __future__ import annotations
 
 import json
@@ -43,105 +32,80 @@ def inspect_harness_slots(
     project_root: Path,
     active_task_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Inspect and extract current live configuration across all 8 canonical harness slots."""
+    """Report observed files and effective settings, without claiming runtime enforcement."""
+    from autoharness import agents, config, recipes
+    import os
+    import sqlite3
+
     root = project_root.resolve()
-    slots_data: dict[str, Any] = {}
+    info = active_task_info or {}
+    agent_info = info.get("agent")
+    agent_name = agent_info.get("name") if isinstance(agent_info, dict) else agent_info
+    if not agent_name:
+        agent_name = agents.detect()
+    adapter = agents.AGENTS.get(agent_name)
+    skills_dir = adapter.skills_path(root) if adapter else root / ".agents" / "skills"
+    installed = sorted(p.parent.name for p in skills_dir.glob("*/SKILL.md"))
+    settings = {}
+    errors = []
+    for key in config.SETTINGS:
+        try:
+            value, source = config.resolve(root, key)
+            settings[key] = {"value": value, "source": source}
+        except (ValueError, OSError, TypeError) as exc:
+            errors.append(f"{key}: {exc}")
 
-    # 1. system_prompt
-    agent_info = (active_task_info or {}).get("agent") or "autoharness"
-    agent_name = agent_info if isinstance(agent_info, str) else agent_info.get("name", "autoharness")
-    slots_data["system_prompt"] = {
-        "agent": agent_name,
-        "mode": (active_task_info or {}).get("mode", "standard"),
-        "description": "Standard disciplined engineering lifecycle with active credit assignment.",
-    }
-
-    # 2. guardrails
-    guardrails: list[dict[str, Any]] = [
-        {"name": "NoGitPushWithoutConsent", "type": "hard_invariant", "active": True},
-        {"name": "DeterministicASTPolicies", "type": "static_analysis", "rules": ["DEAD_PRIVATE_METHOD", "SILENCED_EXCEPTION", "UNBOUNDED_RESOURCE_OPEN"]},
-        {"name": "DynamicSecretRedaction", "type": "runtime_shield", "active": True},
-    ]
-    slots_data["guardrails"] = {
-        "total_rules": len(guardrails),
-        "rules": guardrails,
-    }
-
-    # 3. memory
     mem_db = root / ".autoharness" / "memory.db"
-    mem_count = 0
+    mem_count = None
+    mem_error = None
     if mem_db.is_file():
         try:
-            import sqlite3
-            con = sqlite3.connect(mem_db)
+            con = sqlite3.connect(mem_db.as_uri() + "?mode=ro", uri=True)
             try:
-                cur = con.cursor()
-                cur.execute("SELECT count(*) FROM memory_docs")
-                row = cur.fetchone()
-                mem_count = row[0] if row else 0
+                mem_count = con.execute("SELECT count(*) FROM memory_docs").fetchone()[0]
             finally:
                 con.close()
-        except (sqlite3.Error, OSError):
-            mem_count = 0
-    slots_data["memory"] = {
-        "backend": "sqlite_fts5_bm25",
-        "db_path": str(mem_db) if mem_db.is_file() else None,
-        "indexed_documents": mem_count,
+        except sqlite3.Error as exc:
+            mem_error = str(exc)
+    recipe_dir = recipes.home() / "recipes"
+    # Hooks live in agent settings, not in a fictitious .autoharness/hooks directory.
+    candidates = [root / ".claude" / "settings.json", root / ".claude" / "settings.local.json",
+                  Path.home() / ".claude" / "settings.json", root / ".agents" / "hooks.json",
+                  root / ".zcode" / "config.json", Path.home() / ".zcode" / "cli" / "setting.json",
+                  Path(os.environ.get("KIMI_CODE_HOME", Path.home() / ".kimi-code")) / "config.toml",
+                  Path.home() / ".gemini" / "config" / "hooks.json"]
+    hook_sources = []
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            if path.suffix == ".toml":
+                import tomllib
+                data = tomllib.loads(path.read_text("utf-8"))
+            else:
+                data = json.loads(path.read_text("utf-8-sig"))
+            if isinstance(data, dict) and "hooks" in data:
+                hook_sources.append({"path": str(path), "configured": bool(data["hooks"])})
+        except (ValueError, OSError) as exc:
+            hook_sources.append({"path": str(path), "error": str(exc)})
+    slots_data = {
+        "system_prompt": {"agent": agent_name, "mode": info.get("mode"),
+                          "prompt_status": "unavailable: agent prompt is not exposed"},
+        "guardrails": {"settings": settings, "errors": errors, "enforcement_status": "unknown"},
+        "memory": {"backend": "sqlite_fts5_bm25", "db_path": str(mem_db) if mem_db.is_file() else None,
+                   "indexed_documents": mem_count, "error": mem_error},
+        "skills": {"skills_directory": str(skills_dir), "total_skills": len(installed),
+                   "installed": installed},
+        "tool_guidance": {"mcp_config_path": str(adapter.mcp_path(root)) if adapter else None,
+                          "gateway_config_path": str(root / ".autoharness" / "gateway.json"),
+                          "guidance_status": "unavailable: agent instructions are not exposed"},
+        "scripts": {"recipes_directory": str(recipe_dir),
+                    "available_recipes": sorted(p.name for p in recipe_dir.glob("*.json"))},
+        "subagents": {"topology_status": "unavailable: runtime delegation is not exposed"},
+        "middleware": {"hook_sources": hook_sources, "enforcement_status": "unknown"},
     }
-
-    # 4. skills
-    skills_dir = root / ".agents" / "skills"
-    installed_skills: list[str] = []
-    if skills_dir.is_dir():
-        for item in sorted(skills_dir.iterdir()):
-            if item.is_dir() and (item / "SKILL.md").is_file():
-                installed_skills.append(item.name)
-    slots_data["skills"] = {
-        "skills_directory": str(skills_dir),
-        "total_skills": len(installed_skills),
-        "installed": installed_skills,
-    }
-
-    # 5. tool_guidance
-    slots_data["tool_guidance"] = {
-        "strict_powershell": True,
-        "no_bash_syntax": True,
-        "token_minimization": True,
-        "zero_dependency_stdlib": True,
-    }
-
-    # 6. scripts
-    recipes_dir = root / ".autoharness" / "recipes"
-    recipes: list[str] = []
-    if recipes_dir.is_dir():
-        recipes = [f.name for f in sorted(recipes_dir.iterdir()) if f.is_file()]
-    slots_data["scripts"] = {
-        "recipes_directory": str(recipes_dir) if recipes_dir.is_dir() else None,
-        "available_recipes": recipes,
-    }
-
-    # 7. subagents
-    slots_data["subagents"] = {
-        "default_topology": "coordinator_with_independent_critic",
-        "available_roles": ["coordinator", "self", "critic", "research", "swarm_worker"],
-    }
-
-    # 8. middleware
-    hooks_dir = root / ".autoharness" / "hooks"
-    active_hooks: list[str] = []
-    if hooks_dir.is_dir():
-        active_hooks = [h.name for h in sorted(hooks_dir.iterdir()) if h.is_file()]
-    slots_data["middleware"] = {
-        "pre_tool_validation": True,
-        "secret_masking_interceptor": True,
-        "active_hooks": active_hooks,
-    }
-
-    return {
-        "slots_version": "harness2-8slot-v1",
-        "root": str(root).replace("\\", "/"),
-        "slots": slots_data,
-    }
+    return {"slots_version": "harness2-8slot-v1", "read_only": True,
+            "root": str(root).replace("\\", "/"), "slots": slots_data}
 
 
 def export_harness_slots(
@@ -184,12 +148,13 @@ def format_slots_report(slots_inspection: dict[str, Any]) -> str:
     """Format 8-slot harness scaffolding state into clean, human-readable Markdown."""
     slots = slots_inspection.get("slots", {})
     lines: list[str] = [
-        "# 8-Slot Harness Scaffolding (Google Research Harness² Model)",
+        "# 8-Slot Harness Scaffolding (Read-only Inventory)",
         "",
         "## Overview",
         f"- Architecture: 8 Canonical Modular Slots (Version: {slots_inspection.get('slots_version', 'v1')})",
         f"- Target Root: `{slots_inspection.get('root', '.')}`",
         "",
+        "This is an inventory of observed configuration; exports do not apply runtime changes.",
         "## Slot Status",
     ]
 

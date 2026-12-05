@@ -1,5 +1,6 @@
 """Unit tests for Continuous Autonomy Self-Driving Loop (autoharness drive)."""
 import json
+import sys
 import pytest
 from pathlib import Path
 
@@ -67,6 +68,7 @@ def test_drive_execution_success(tmp_path: Path):
 
     def mock_executor(item):
         executed_ids.append(item["id"])
+        (proj_root / "fix.txt").write_text("fixed", encoding="utf-8")
         return True, "Mock implementation verified"
 
     res = drive.run_drive_loop(
@@ -74,7 +76,7 @@ def test_drive_execution_success(tmp_path: Path):
         max_tasks=1,
         dry_run=False,
         task_executor=mock_executor,
-        test_command=None,
+        test_command=f'"{sys.executable}" -c "from pathlib import Path; p=Path(\'fix.txt\'); assert not p.exists() or p.read_text() == \'fixed\'"',
     )
 
     assert res["status"] == "completed"
@@ -122,7 +124,7 @@ def test_drive_regression_failure_and_rollback(tmp_path: Path, monkeypatch):
 
     # Mock rollback to check it gets called
     rollback_called = []
-    monkeypatch.setattr(drive, "rollback_changes", lambda p: (rollback_called.append(True) or True, "mock rollback ok"))
+    monkeypatch.setattr(drive, "rollback_changes", lambda p, snapshot_id=None: (rollback_called.append(True) or True, "mock rollback ok"))
 
     def failing_executor(item):
         return False, "Failed to compile generated code"
@@ -151,8 +153,8 @@ def test_default_backlog_executor(tmp_path: Path):
 
     item = {"id": 42, "text": "Implement benchmark baseline"}
     passed, log = drive.default_backlog_executor(item, proj_root)
-    assert passed
-    assert "Swarm plan" in log
+    assert not passed
+    assert "No backlog executor" in log
 
 
 def test_cli_and_gateway_drive_commands(tmp_path: Path, monkeypatch, capsys):
@@ -246,6 +248,7 @@ def test_drive_broken_harness_recorded(tmp_path: Path, monkeypatch):
 
     # Mock task succeeds but regression check fails with broken test fixture
     def mock_executor(item):
+        (proj_root / "code.py").write_text("value = 1", encoding="utf-8")
         return True, "Task code written"
 
     sentinel_calls = []
@@ -262,7 +265,7 @@ def test_drive_broken_harness_recorded(tmp_path: Path, monkeypatch):
         )
 
     monkeypatch.setattr(drive, "run_regression_sentinel", mock_sentinel)
-    monkeypatch.setattr(drive, "rollback_changes", lambda p: (True, "Rollback ok"))
+    monkeypatch.setattr(drive, "rollback_changes", lambda p, snapshot_id=None: (True, "Rollback ok"))
 
     res = drive.run_drive_loop(
         proj_root,

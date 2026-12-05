@@ -51,14 +51,14 @@ def get_tree_sitter_parser(lang: str) -> Any | None:
                         import tree_sitter_javascript as ts_mod
                         language = Language(ts_mod.language())
                     elif lang in ("typescript", "ts"):
-                        import tree_sitter_typescript as ts_mod
-                        language = Language(ts_mod.language_typescript())
+                        import tree_sitter_typescript as ts_typescript
+                        language = Language(ts_typescript.language_typescript())
                     elif lang == "tsx":
-                        import tree_sitter_typescript as ts_mod
-                        language = Language(ts_mod.language_tsx())
+                        import tree_sitter_typescript as ts_typescript
+                        language = Language(ts_typescript.language_tsx())
                     elif lang == "java":
-                        import tree_sitter_java as ts_mod
-                        language = Language(ts_mod.language())
+                        import tree_sitter_java as ts_java
+                        language = Language(ts_java.language())
                     else:
                         return None
                     _LANG_CACHE[lang] = language
@@ -372,7 +372,7 @@ def parse_python_file(file_path: Path) -> dict[str, Any]:
             for alias in node.names:
                 imports.append(alias.name if not alias.asname else f"{alias.name} as {alias.asname}")
         elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
+            mod = "." * node.level + (node.module or "")
             names = [alias.name if not alias.asname else f"{alias.name} as {alias.asname}" for alias in node.names]
             imports.append(f"from {mod} import {', '.join(names)}")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -427,6 +427,9 @@ def parse_python_file(file_path: Path) -> dict[str, Any]:
         "classes": classes,
         "functions": functions,
         "policy_violations": check_ast_policies(content, filename=str(file_path)),
+        # Preserve the compact module display while indexing imports from every scope.
+        "dependency_imports": [ast.unparse(node) for node in ast.walk(tree)
+                               if isinstance(node, (ast.Import, ast.ImportFrom))],
     }
 
 
@@ -630,6 +633,7 @@ def check_ast_policies(
                     queue.append(sub)
         return result
 
+    node: ast.AST
     for node in all_classes:
         private_methods: dict[str, Any] = {}
         for item in node.body:
@@ -960,6 +964,13 @@ def build_dependency_graph(codemap: dict[str, Any]) -> dict[str, Any]:
     module_lookup: dict[str, str] = {}
     stem_counts: dict[str, int] = collections.defaultdict(int)
     stem_to_mod: dict[str, str] = {}
+    root_str = str(codemap.get("root") or "").strip()
+    root_path = Path(root_str) if root_str else None
+    root_pkg = (
+        root_path.name
+        if root_path and root_path.name and ("__init__.py" in modules or (root_path / "__init__.py").is_file())
+        else ""
+    )
 
     for m_path in all_modules:
         norm_path = m_path.replace("\\", "/")
@@ -983,10 +994,14 @@ def build_dependency_graph(codemap: dict[str, Any]) -> dict[str, Any]:
         if parts:
             dotted_full = ".".join(parts)
             module_lookup[dotted_full] = norm_path
+            if root_pkg and parts[0] != root_pkg:
+                module_lookup[f"{root_pkg}.{dotted_full}"] = norm_path
             # If path starts with src/ or lib/, also index package root directly
             if len(parts) > 1 and parts[0] in ("src", "lib"):
                 dotted_sub = ".".join(parts[1:])
                 module_lookup[dotted_sub] = norm_path
+        elif root_pkg and norm_path == "__init__.py":
+            module_lookup[root_pkg] = norm_path
 
     # Only map unique stems to prevent ambiguous collisions
     for stem, count in stem_counts.items():
@@ -996,17 +1011,6 @@ def build_dependency_graph(codemap: dict[str, Any]) -> dict[str, Any]:
     def _resolve_candidate(cand: str) -> str | None:
         if cand in module_lookup:
             return module_lookup[cand]
-        if "." in cand:
-            parts = cand.split(".")
-            for k in range(len(parts), 0, -1):
-                sub_slash = "/".join(parts[-k:])
-                if sub_slash in module_lookup:
-                    return module_lookup[sub_slash]
-            last = parts[-1]
-            if last in stem_to_mod:
-                return stem_to_mod[last]
-        if cand in stem_to_mod:
-            return stem_to_mod[cand]
         return None
 
     adjacency: dict[str, set[str]] = {m: set() for m in all_modules}
@@ -1016,7 +1020,7 @@ def build_dependency_graph(codemap: dict[str, Any]) -> dict[str, Any]:
     for src_mod, mod_data in modules.items():
         norm_src = src_mod.replace("\\", "/")
         src_dir = Path(norm_src).parent
-        imports = mod_data.get("imports", [])
+        imports = mod_data.get("dependency_imports", mod_data.get("imports", []))
 
         for imp in imports:
             raw_imp = imp.strip()
@@ -1033,26 +1037,17 @@ def build_dependency_graph(codemap: dict[str, Any]) -> dict[str, Any]:
                     for _ in range(dot_count - 1):
                         target_dir = target_dir.parent
 
-                    if remainder:
-                        cand1 = str(target_dir / f"{remainder}.py").replace("\\", "/")
-                        cand2 = str(target_dir / remainder / "__init__.py").replace("\\", "/")
-                        if cand1 in modules:
-                            adjacency[norm_src].add(cand1)
-                            matched = True
-                        elif cand2 in modules:
-                            adjacency[norm_src].add(cand2)
-                            matched = True
-                    else:
-                        names = [n.strip().split()[0] for n in names_str.split(",") if n.strip()]
-                        for n in names:
-                            cand1 = str(target_dir / f"{n}.py").replace("\\", "/")
-                            cand2 = str(target_dir / n / "__init__.py").replace("\\", "/")
-                            if cand1 in modules:
-                                adjacency[norm_src].add(cand1)
+                    relative_base = target_dir / remainder.replace(".", "/") if remainder else target_dir
+                    candidates = [relative_base] if remainder else []
+                    candidates.extend(relative_base / n.strip().split()[0]
+                                      for n in names_str.split(",") if n.strip())
+                    for candidate in candidates:
+                        for path in (candidate.with_suffix(".py"), candidate / "__init__.py"):
+                            relative_target = path.as_posix()
+                            if relative_target in modules:
+                                adjacency[norm_src].add(relative_target)
                                 matched = True
-                            elif cand2 in modules:
-                                adjacency[norm_src].add(cand2)
-                                matched = True
+                                break
                 else:
                     direct_target = _resolve_candidate(mod_name)
                     if direct_target:
@@ -1061,13 +1056,9 @@ def build_dependency_graph(codemap: dict[str, Any]) -> dict[str, Any]:
 
                     names = [n.strip().split()[0] for n in names_str.split(",") if n.strip()]
                     for n in names:
-                        combined = f"{mod_name}.{n}"
-                        sub_target = _resolve_candidate(combined)
+                        sub_target = _resolve_candidate(f"{mod_name}.{n}")
                         if sub_target:
                             adjacency[norm_src].add(sub_target)
-                            matched = True
-                        elif n in stem_to_mod and stem_counts[n] == 1:
-                            adjacency[norm_src].add(stem_to_mod[n])
                             matched = True
 
                 if not matched and not mod_name.startswith("."):
@@ -1137,7 +1128,7 @@ def build_dependency_graph(codemap: dict[str, Any]) -> dict[str, Any]:
 
 
 def detect_architecture_cycles(
-    dep_graph: dict[str, Any] | dict[str, list[str]],
+    dep_graph: dict[str, Any],
     max_cycles: int = 200,
 ) -> list[list[str]]:
     """Detect all elementary directed cycles in the dependency graph using ordered Tiernan search."""
@@ -1173,7 +1164,7 @@ def detect_architecture_cycles(
 
 
 def detect_boundary_violations(
-    dep_graph: dict[str, Any] | dict[str, list[str]],
+    dep_graph: dict[str, Any],
     rules: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Detect architectural boundary and layer isolation violations across module dependencies."""

@@ -21,7 +21,6 @@ kept.json, so it never touches servers or skills the user set up by hand.
 
 from __future__ import annotations
 
-import fnmatch
 import hashlib
 import json
 import os
@@ -36,11 +35,8 @@ from typing import Callable
 
 from autoharness import agents, approvals, lang, transactions
 from autoharness.agents import Agent, AgentError
+from autoharness.state_primitives import HarnessError, RUNTIME_JUNK, _hash_dir, _is_junk
 from autoharness.trust import ScanFinding, is_blocking, scan_skill
-
-
-class HarnessError(Exception):
-    pass
 
 
 def _agent(name: str | None) -> Agent:
@@ -84,23 +80,6 @@ def _seal_matches(path: Path) -> bool | None:
         return None
     # written in text mode: on Windows the file holds CRLF where the sealed text had LF
     return approvals.sealed(path.read_bytes().replace(b"\r\n", b"\n"), sig.read_text("ascii"))
-
-
-# Files a skill's own scripts or the OS create at runtime; they are not user edits.
-RUNTIME_JUNK = ("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "*.pyc", ".DS_Store", "Thumbs.db")
-
-
-def _is_junk(rel: Path) -> bool:
-    return any(part == pat or fnmatch.fnmatch(part, pat) for part in rel.parts for pat in RUNTIME_JUNK)
-
-
-def _hash_dir(root: Path) -> str:
-    h = hashlib.sha256()
-    for p in sorted(root.rglob("*")):
-        if p.is_file() and not _is_junk(p.relative_to(root)):
-            h.update(str(p.relative_to(root)).replace("\\", "/").encode())
-            h.update(p.read_bytes())
-    return h.hexdigest()
 
 
 STATE_GITIGNORE = "*\n!.gitignore\n!config.json\n!kept.json\n!gateway.json\n!followups.json\n!rulings.json\n!ontology.md\n!assumptions.json\n"
@@ -212,7 +191,7 @@ def _uninstall_skill(skills: Path, name: str, sha256: str, backups: Path) -> boo
 def parse_skill_spec(spec: str) -> tuple[str, str]:
     """`owner/repo@skill` -> (`owner/repo`, `skill`); `local:<name>` -> (`local`, `<name>`)."""
     if spec.startswith("local:"):
-        from autoharness import library  # lazy: library imports env
+        from autoharness import library
         library.validate_name(spec[len("local:"):])
         return "local", spec[len("local:"):]
     if "@" not in spec or spec.count("/") < 1:
@@ -531,7 +510,7 @@ class Task:
 
     def planned_skill_problems(self) -> tuple[list[str], list[str]]:
         """(blocking, warnings) for the skills the brief said this task would create."""
-        from autoharness import library  # lazy: library imports env
+        from autoharness import library
         blocking, warnings = [], []
         lock = self.skills_lock()
         kept = self.project.kept()["skills"]
@@ -717,7 +696,7 @@ class Task:
 
     def new_skill(self, name: str, description: str) -> Path:
         """Scaffold a skill the agent will write itself; it is tracked like any installed skill."""
-        from autoharness import library  # lazy: library imports env
+        from autoharness import library
         library.validate_name(name)
         dest = self.skills_dir / name
         if name in self.project.kept()["skills"]:   # before `already exists`: the kept skill is that directory
@@ -776,7 +755,7 @@ class Task:
 
     def teardown(self, policy: str = "keep") -> dict:
         """End the task. `keep` leaves its harness installed at project level, `remove` uninstalls it."""
-        from autoharness import library  # lazy: library imports env
+        from autoharness import library
         nothing = {"mcp": [], "skills": []}
         unsaved = [s for s, e in self.skills_lock().items() if e.get("source") == "generated"
                    and not library.exists(s) and existing_skill_dir(self.skills_dir, s)]
