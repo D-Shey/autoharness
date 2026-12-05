@@ -124,16 +124,50 @@ def extract_image_wireframe(img_path: Path) -> dict[str, Any]:
         brightest_pt = [(max_idx % 64) * width // 64, (max_idx // 64) * height // 36]
         darkest_pt = [(min_idx % 64) * width // 64, (min_idx // 64) * height // 36]
 
+        grid_img = rgb.resize((16, 9))
+        grid_data = list(getattr(grid_img, "get_flattened_data", grid_img.getdata)())
+        grid_16x9 = [
+            [[int(c[0]), int(c[1]), int(c[2])] for c in grid_data[r * 16 : (r + 1) * 16]]
+            for r in range(9)
+        ]
+
     return {
         "dimensions": [width, height],
         "aspect_ratio": f"{width}:{height}",
         "color_mode": mode,
         "quadrant_ambient": quad_colors,
+        "grid_16x9": grid_16x9,
         "focal_points": {
             "brightest": brightest_pt,
             "darkest": darkest_pt,
         },
     }
+
+
+def compute_grid_convergence(
+    ref_grid: list[list[list[int]]],
+    target_grid: list[list[list[int]]],
+) -> float:
+    """Compute normalized [0.0, 1.0] regional color/luminance convergence between two 16x9 grids."""
+    if not ref_grid or not target_grid:
+        return 0.0
+    rows = min(len(ref_grid), len(target_grid))
+    if rows == 0:
+        return 0.0
+    total_diff = 0.0
+    count = 0
+    for r in range(rows):
+        cols = min(len(ref_grid[r]), len(target_grid[r]))
+        for c in range(cols):
+            rc = ref_grid[r][c]
+            tc = target_grid[r][c]
+            if len(rc) < 3 or len(tc) < 3:
+                continue
+            total_diff += (abs(rc[0] - tc[0]) + abs(rc[1] - tc[1]) + abs(rc[2] - tc[2])) / (3.0 * 255.0)
+            count += 1
+    if count == 0:
+        return 0.0
+    return round(max(0.0, 1.0 - (total_diff / count)), 4)
 
 
 def _do_cv2_contour_extract(
@@ -643,6 +677,31 @@ def check_stencil(stencil_path_or_id: str | Path, target_path: Path, project_roo
         return {"status": "error", "error": f"Target not found: {target_path}"}
 
     if target_path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"):
+        ref_grid = None
+        try:
+            loaded_ref = json.loads(s_path.read_text("utf-8", errors="replace"))
+            bp = loaded_ref.get("blueprint", loaded_ref) if isinstance(loaded_ref, dict) else {}
+            if isinstance(bp, dict):
+                ref_grid = bp.get("grid_16x9") or (bp.get("wireframe_metadata") or {}).get("grid_16x9")
+        except (OSError, ValueError, TypeError):
+            ref_grid = None
+        if ref_grid:
+            tgt_wf = extract_image_wireframe(target_path)
+            tgt_grid = tgt_wf.get("grid_16x9")
+            if not tgt_grid:
+                return {
+                    "status": "error",
+                    "conforms": False,
+                    "type": "raster_artifact",
+                    "error": tgt_wf.get("error", "unable to extract 16x9 grid from target image"),
+                }
+            score = compute_grid_convergence(ref_grid, tgt_grid)
+            return {
+                "status": "ok" if score >= 0.65 else "fail",
+                "conforms": score >= 0.65,
+                "type": "raster_artifact",
+                "convergence_score": score,
+            }
         return {"status": "ok", "conforms": True, "type": "raster_artifact"}
 
     stencil_text = s_path.read_text("utf-8", errors="replace").strip()

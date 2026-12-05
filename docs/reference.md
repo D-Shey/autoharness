@@ -42,7 +42,7 @@ Every command prints JSON. Exit code `3` means the user's consent is needed. `--
 | `journal` | the draft of this task's entry in the project's journal, and where it goes |
 | `ruling add` | a review point the user rejected, so later critics in the project do not raise it again |
 | `config get\|set [teardown keep\|remove \| allowed_hosts "<hosts>" \| min_mode any\|full\|reviewed \| journal "<path>"\|off] [--global]` | settings |
-| `gateway install\|uninstall\|status\|serve\|approve [--user]` | the autoharness MCP server through which new servers work without a restart, offering Code Mode, Active Context Pruning, persistent memory, AST Code Map, Harness\u00b2 Slot Inspection, Consequence Simulation, Output Compression, Regression Sentinel, Session Compaction, Swarm Barriers, Memory Reconciliation, and Permissions tools; `--user` puts it into the agent's own config (agy, Cursor, Gemini, Qwen, GigaCode), where it serves whatever project the agent runs in |
+| `gateway install\|uninstall\|status\|serve\|approve [--user]` | the autoharness MCP server through which new servers work without a restart, offering Code Mode, Active Context Pruning, persistent memory, AST Code Map, Harness\u00b2 Slot Inspection, Consequence Simulation, Output Compression, Regression Sentinel, Session Compaction, Swarm Barriers, Memory Reconciliation, Permissions, Lazy Skills over MCP (`harness_skills_list`, `harness_skill_load`), and MCP Elicitation (`harness_elicit`); `--user` puts it into the agent's own config (agy, Cursor, Gemini, Qwen, GigaCode), where it serves whatever project the agent runs in |
 | `memory search\|index\|status [query] [--kind ...] [--mode hybrid\|fts\|vector] [--limit N]` | in-process SQLite FTS5 persistent memory with BM25 ranking, LEANN-style selective recomputation vector index, and Reciprocal Rank Fusion (RRF) hybrid retrieval (`.autoharness/memory.db`) |
 | `memory reconcile [--prune-orphans] [--kind all\|ruling\|lesson\|review\|followup] [--json]` | audit persistent memory against ground-truth workspace files and AST symbols; detect orphaned entries (deleted task dirs, missing code files), stale references, and conflicting prescriptive policies; `--prune-orphans` removes broken entries in an atomic `SAVEPOINT` |
 | `codemap [path] [-q QUERY] [--json]` | AST Code Map and structural symbol index: extracts classes, methods, signatures and docstrings via Python stdlib `ast`, reducing context tokens by 80-90% |
@@ -68,6 +68,7 @@ Every command prints JSON. Exit code `3` means the user's consent is needed. `--
 | `openspec [status\|sync\|changes] [--change NAME] [--json]` | OpenSpec spec-driven development compatibility bridge |
 | `ontology [show\|init\|add\|query\|check] [target] [--section SEC] [--term TERM] [--json]` | Ontology 2.0 living natural-language semantic map (`.autoharness/ontology.md`), auto-indexed into persistent memory and injected into critic reviews |
 | `truth [audit\|churn\|postmortem\|assumptions] [query] [--commits N] [--json]` | Dormant Data Truth Engine & Delayed Assumption Postmortem: detects git thrashing, recurring followups after `done`, unconfirmed reviews, and falsified assumptions |
+| `rewind [snapshot\|list\|apply] [paths...] [--id ID] [--label LABEL]` | non-Git workspace file snapshots and transactional file rewind (`transactions.py`) |
 | `install-skill` / `install-hook` / `waive` | installs the skill and the hook; skips autoharness in a session on the user's word |
 | `agents` | the supported agents and their paths |
 
@@ -82,6 +83,7 @@ Every command prints JSON. Exit code `3` means the user's consent is needed. `--
 | `.autoharness/logs/` | full uncompressed logs preserved by `skim` for drill-down debugging |
 | `.autoharness/folded/` | reversible compacted session transcripts from `compact run` |
 | `.autoharness/memory.db` | SQLite FTS5 persistent memory (rulings, lessons, reviews, follow-ups) |
+| `.autoharness/drive_checkpoints.db` | SQLite durable checkpoint state machine for `autoharness drive` sessions |
 | `.autoharness/snapshots/` | sentinel baseline snapshots for rollback guard |
 | `~/.autoharness/` | `recipes/`, the library of your own skills `skills/`, the global `config.json`, gateway approvals, your own language files `lang/` (`AUTOHARNESS_HOME` overrides) |
 | `src/autoharness/data/catalog.json` | the curated catalog of capabilities, servers and trusted publishers |

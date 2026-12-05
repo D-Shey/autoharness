@@ -1096,6 +1096,63 @@ def verify_swarm_plan_contracts(plan: SwarmPlan, project_root: Path) -> dict[str
     }
 
 
+def validate_boundary_contracts(
+    contracts: list[dict[str, Any]],
+    project_root: Path,
+) -> dict[str, Any]:
+    """Verify cross-component boundary contracts (shared JSON keys/values across component artifacts)."""
+    root = project_root.resolve()
+    violations: list[dict[str, str]] = []
+    checked = 0
+    for contract in contracts:
+        checked += 1
+        src_rel = contract.get("source_file", "")
+        tgt_rel = contract.get("target_file", "")
+        shared_keys = list(contract.get("shared_keys", []))
+        src_path = (root / src_rel).resolve()
+        tgt_path = (root / tgt_rel).resolve()
+        if not src_path.is_relative_to(root) or not tgt_path.is_relative_to(root):
+            violations.append({
+                "contract": f"{src_rel} <-> {tgt_rel}",
+                "reason": "Boundary path escapes project root",
+            })
+            continue
+        if not src_path.is_file() or not tgt_path.is_file():
+            violations.append({
+                "contract": f"{src_rel} <-> {tgt_rel}",
+                "reason": "Missing boundary artifact file",
+            })
+            continue
+        try:
+            src_data = json.loads(src_path.read_text(encoding="utf-8"))
+            tgt_data = json.loads(tgt_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            violations.append({"contract": f"{src_rel} <-> {tgt_rel}", "reason": f"Invalid JSON: {e}"})
+            continue
+        if not isinstance(src_data, dict) or not isinstance(tgt_data, dict):
+            violations.append({
+                "contract": f"{src_rel} <-> {tgt_rel}",
+                "reason": "Boundary artifacts must be JSON objects",
+            })
+            continue
+        for key in shared_keys:
+            if key not in src_data or key not in tgt_data:
+                violations.append({
+                    "contract": f"{src_rel} <-> {tgt_rel}",
+                    "reason": f"Missing shared boundary key: {key}",
+                })
+            elif src_data[key] != tgt_data[key]:
+                violations.append({
+                    "contract": f"{src_rel} <-> {tgt_rel}",
+                    "reason": f"Boundary value mismatch on '{key}': {src_data[key]!r} != {tgt_data[key]!r}",
+                })
+    return {
+        "status": "passed" if not violations else "failed",
+        "checked": checked,
+        "violations": violations,
+    }
+
+
 def format_swarm_verify_report(report: dict[str, Any]) -> str:
     """Format Swarm contract barrier verification results into clean Markdown."""
     lines = [

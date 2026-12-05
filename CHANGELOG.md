@@ -15,6 +15,11 @@ All notable changes to AutoHarness are listed here. The format follows
 - **Deterministic Skill & Step Enforcement** (`sentinel.py`, `commands/briefing.py`): `detect_required_capabilities` and `enforce_required_steps` integrated into `cmd_brief`.
 - **State-Bound Verification Receipts & Visual Artifact Critic** (`evidence.py`, `verification.py`): `compute_inputs_digest`, `verify_state_bound_receipt`, and `verify_visual_artifact` wired into `evidence.add` for `.svg`/`.png` deliverables.
 - **Closed-Loop QA Handoff Packet** (`reviewers.py`, `evidence.py`): `build_qa_handoff_packet` attached to `critic_prompt` outputs.
+- **Non-Git Workspace File Rewind** (`transactions.py`, `cli.py`, `commands/subsystems.py`): `snapshot_files`, `list_snapshots`, `rewind_snapshot`, and `autoharness rewind [snapshot|list|apply]` CLI subcommand with directory and path-escape guards.
+- **SQLite Durable Checkpoints & 16x9 Stencil Convergence** (`drive.py`, `stencil.py`): `CheckpointStore` with `VALID_CHECKPOINT_TRANSITIONS` and `check_convergence_regression`; `grid_16x9` extraction and `compute_grid_convergence`.
+- **AST Blast-Radius, ThreatDefence Signatures & Boundary Contracts** (`consequence.py`, `swarm.py`): `compute_ast_blast_radius` (with relative import resolution), `scan_agent_threat_signatures` (`AGENTIC_THREAT_SIGNATURES`), and `validate_boundary_contracts`.
+- **Skill ROI Telemetry** (`telemetry.py`, `lessons.py`): `compute_skill_roi` and `skill_roi_recommendations` correlating task pass rates with `outcomes.json` and `insights.json`.
+- **Lazy Skills over MCP & Elicitation Protocol** (`gateway.py`): `harness_skills_list`, `harness_skill_load`, and `harness_elicit` (`elicitation/create` round-trip and capability tracking).
 
 ### Fixed
 - **Stencil Image Contour Extraction** (`stencil.py`):

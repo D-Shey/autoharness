@@ -235,6 +235,22 @@ META_TOOLS = [
          "max_commits": {"type": "integer", "description": "Recent commits to inspect for git churn (default: 50)"},
          "min_subsequent_tasks": {"type": "integer", "description": "Subsequent tasks before validating pending assumptions"},
          "raw_json": {"type": "boolean", "description": "Return structured JSON instead of Markdown report."}}}},
+    {"name": "harness_skills_list",
+     "description": "Lazy Skills over MCP: return only skill names and short descriptions without loading full SKILL.md bodies into context.",
+     "inputSchema": {"type": "object", "properties": {
+         "query": {"type": "string", "description": "Optional substring filter on skill name or description."}}}},
+    {"name": "harness_skill_load",
+     "description": "Lazy Skills over MCP: load a specific skill's SKILL.md (or a single ## section) on demand.",
+     "inputSchema": {"type": "object", "properties": {
+         "name": {"type": "string", "description": "Skill directory name (e.g. code-frugality)."},
+         "section": {"type": "string", "description": "Optional markdown heading (e.g. Steps) to extract only that section."}},
+                     "required": ["name"]}},
+    {"name": "harness_elicit",
+     "description": "Build an MCP Elicitation (elicitation/create) JSON-RPC request payload for structured human-in-the-loop clarification.",
+     "inputSchema": {"type": "object", "properties": {
+         "message": {"type": "string", "description": "Prompt shown to the user."},
+         "requestedSchema": {"type": "object", "description": "JSON Schema describing the requested fields."}},
+                     "required": ["message"]}},
 ]
 STARTUP_WAIT = 30.0  # seconds a call waits for a server that is still starting
 LIST_CHANGED = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
@@ -245,6 +261,124 @@ def find_project(start: Path) -> Path | None:
         if (d / ".autoharness" / "gateway.json").exists():
             return d
     return None
+
+
+def _parse_skill_frontmatter(text: str) -> tuple[str, str]:
+    """Extract (name, description) from SKILL.md YAML frontmatter without loading the body."""
+    if not text.startswith("---"):
+        return ("", "")
+    end = text.find("\n---", 3)
+    if end == -1:
+        return ("", "")
+    header = text[3:end]
+    name = ""
+    desc = ""
+    for line in header.splitlines():
+        if line.startswith("name:"):
+            name = line.split(":", 1)[1].strip().strip("\"'")
+        elif line.startswith("description:"):
+            desc = line.split(":", 1)[1].strip().strip("\"'")
+    return (name, desc)
+
+
+def _skill_roots(project_root: Path) -> list[Path]:
+    return [
+        project_root / ".autoharness" / "skills",
+        project_root / ".agents" / "skills",
+        project_root / ".gemini" / "skills",
+    ]
+
+
+def discover_lazy_skills(project_root: Path, query: str = "") -> list[dict[str, str]]:
+    """Return compact skill metadata (name, description, source) without full SKILL.md content."""
+    root = project_root.resolve()
+    seen: set[str] = set()
+    items: list[dict[str, str]] = []
+    q = query.strip().lower()
+    for base in _skill_roots(root):
+        if not base.is_dir():
+            continue
+        for skill_dir in sorted(base.iterdir()):
+            if not skill_dir.is_dir():
+                continue
+            skill_md = skill_dir / "SKILL.md"
+            if not skill_md.is_file():
+                continue
+            raw_head = skill_md.read_text(encoding="utf-8", errors="replace")[:2048]
+            fm_name, fm_desc = _parse_skill_frontmatter(raw_head)
+            sname = fm_name or skill_dir.name
+            if sname in seen:
+                continue
+            if q and q not in sname.lower() and q not in fm_desc.lower():
+                continue
+            seen.add(sname)
+            items.append({
+                "name": sname,
+                "description": fm_desc,
+                "path": skill_md.relative_to(root).as_posix(),
+            })
+    return items
+
+
+def load_lazy_skill(project_root: Path, name: str, section: str = "") -> dict[str, str]:
+    """Lazily load a skill's SKILL.md (or a specific ## section) by name."""
+    clean = name.strip()
+    if not clean or "/" in clean or "\\" in clean or ".." in clean:
+        return {"status": "error", "error": f"invalid skill name: {name!r}"}
+    root = project_root.resolve()
+    for base in _skill_roots(root):
+        if not base.is_dir():
+            continue
+        cand = (base / clean / "SKILL.md").resolve()
+        if not (cand.is_relative_to(root) and cand.is_file()):
+            # Fallback: match by frontmatter name when directory name differs
+            cand = None
+            for skill_dir in sorted(base.iterdir()):
+                if not skill_dir.is_dir():
+                    continue
+                md = (skill_dir / "SKILL.md").resolve()
+                if not md.is_relative_to(root) or not md.is_file():
+                    continue
+                fm_name, _ = _parse_skill_frontmatter(md.read_text(encoding="utf-8", errors="replace")[:2048])
+                if fm_name == clean:
+                    cand = md
+                    break
+        if cand is None or not cand.is_file():
+            continue
+        content = cand.read_text(encoding="utf-8", errors="replace")
+        if section:
+            pat = re.compile(rf"^##+\s+{re.escape(section)}\b.*$", re.M | re.I)
+            m = pat.search(content)
+            if not m:
+                return {"status": "error", "error": f"section {section!r} not found in skill {clean!r}"}
+            rest = content[m.start():]
+            nxt = re.search(r"\n##\s+", rest[1:])
+            content = rest[: nxt.start() + 1] if nxt else rest
+        return {
+            "status": "ok",
+            "name": clean,
+            "section": section,
+            "path": cand.relative_to(root).as_posix(),
+            "content": content.strip(),
+        }
+    return {"status": "error", "error": f"skill not found: {clean!r}"}
+
+
+def build_elicitation_request(
+    message: str,
+    requested_schema: dict,
+    request_id: str | int = "elicit-1",
+) -> dict:
+    """Build an MCP elicitation/create JSON-RPC 2.0 request payload."""
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "elicitation/create",
+        "params": {
+            "message": message,
+            "requestedSchema": requested_schema,
+        },
+    }
 
 
 CALLS_FILE = "gateway.calls.json"
@@ -299,6 +433,10 @@ class Gateway:
         self._lock = threading.RLock()
         self.circuits = CircuitBreakerRegistry()
         self.cache = LRUTtlCache(max_size=256, default_ttl=60.0)
+        self.client_capabilities: dict = {}
+        self._pending_elicitations: dict[str | int, tuple[threading.Event, dict]] = {}
+        self._elicit_lock = threading.Lock()
+        self._elicit_seq = 0
 
     # --- registry and children -------------------------------------------------
 
@@ -1127,16 +1265,80 @@ class Gateway:
             if raw_json or action in ("churn", "assumptions"):
                 return _text(json.dumps(res, indent=2, ensure_ascii=False))
             return _text(truth.format_truth_report(res))
+        if name == "harness_skills_list":
+            root = self.project or self.start
+            if not root:
+                return _text("No project root configured for skills discovery.", error=True)
+            q = str(args.get("query") or "").strip().lower()
+            items = discover_lazy_skills(root, query=q)
+            return _text(json.dumps({"status": "ok", "count": len(items), "skills": items}, indent=2, ensure_ascii=False))
+        if name == "harness_skill_load":
+            root = self.project or self.start
+            if not root:
+                return _text("No project root configured for skill loading.", error=True)
+            skill_name = str(args.get("name") or "").strip()
+            section = str(args.get("section") or "").strip()
+            res = load_lazy_skill(root, skill_name, section=section)
+            if res.get("status") != "ok":
+                return _text(res.get("error", "skill load failed"), error=True)
+            return _text(json.dumps(res, indent=2, ensure_ascii=False))
+        if name == "harness_elicit":
+            msg_text = str(args.get("message") or "").strip()
+            if not msg_text:
+                return _text("`message` is required for harness_elicit.", error=True)
+            schema = args.get("requestedSchema")
+            if schema is not None and not isinstance(schema, dict):
+                return _text("`requestedSchema` must be a JSON object.", error=True)
+            raw_to = args.get("timeout")
+            timeout_s = 30.0 if raw_to is None else float(raw_to)
+            res = self.elicit(msg_text, schema or {"type": "object", "properties": {}}, timeout=timeout_s)
+            return _text(json.dumps(res, indent=2, ensure_ascii=False), error=(res.get("status") == "error"))
         target = self.native_map().get(name)
         if target is None:
             return _text(f"unknown tool {name!r}; call harness_tools to see what is available", True)
         return self._forward(target[0], target[1], args)
+
+    def elicit(self, message: str, requested_schema: dict | None = None, timeout: float = 30.0) -> dict:
+        """Send an MCP elicitation/create request to the client and await its response."""
+        schema = requested_schema or {"type": "object", "properties": {}}
+        if "elicitation" not in self.client_capabilities or self.client_capabilities.get("elicitation") is None:
+            req = build_elicitation_request(message, schema)
+            return {"status": "unsupported", "reason": "client did not declare capabilities.elicitation", "elicitation_request": req}
+        with self._elicit_lock:
+            self._elicit_seq += 1
+            req_id = f"elicit-{self._elicit_seq}"
+            ev = threading.Event()
+            holder: dict = {}
+            self._pending_elicitations[req_id] = (ev, holder)
+        req = build_elicitation_request(message, schema, request_id=req_id)
+        try:
+            self.write(req)
+            if not ev.wait(max(0.01, timeout)):
+                return {"status": "error", "error": f"elicitation request {req_id} timed out after {timeout}s"}
+        finally:
+            with self._elicit_lock:
+                self._pending_elicitations.pop(req_id, None)
+        if "error" in holder:
+            return {"status": "error", "error": holder["error"]}
+        result = holder.get("result") or {}
+        return {
+            "status": "ok",
+            "action": result.get("action", "cancel"),
+            "content": result.get("content", {}),
+        }
 
     # --- JSON-RPC --------------------------------------------------------------
 
     def handle(self, msg: dict) -> dict | None:
         method, rid = msg.get("method"), msg.get("id")
         if method is None:
+            if rid is not None:
+                with self._elicit_lock:
+                    pending = self._pending_elicitations.get(rid)
+                if pending is not None:
+                    ev, holder = pending
+                    holder.update(msg)
+                    ev.set()
             return None
         if rid is None:
             if method == "notifications/initialized":
@@ -1144,7 +1346,9 @@ class Gateway:
             return None
         try:
             if method == "initialize":
-                asked = msg.get("params", {}).get("protocolVersion")
+                params = msg.get("params") or {}
+                self.client_capabilities = dict(params.get("capabilities") or {})
+                asked = params.get("protocolVersion")
                 result = {"protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                           "capabilities": {"tools": {"listChanged": True}},
                           "serverInfo": {"name": "autoharness", "version": __version__},

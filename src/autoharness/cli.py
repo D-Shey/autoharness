@@ -409,6 +409,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--commits", type=int, default=50, help="git commits to scan for churn")
     s.add_argument("--min-tasks", type=int, default=1, help="minimum subsequent tasks before marking pending assumptions validated")
     s.add_argument("--json", action="store_true", help="output structured JSON")
+    s = sub.add_parser("rewind", help="Non-Git workspace file snapshots and transactional file rewind")
+    s.add_argument("action", nargs="?", choices=["snapshot", "list", "apply"], default="list")
+    s.add_argument("paths", nargs="*", help="file paths to snapshot")
+    s.add_argument("--id", default="", help="snapshot id to restore")
+    s.add_argument("--label", default="", help="optional label for snapshot")
     return p
 
 
@@ -420,7 +425,7 @@ COMMANDS = {"plan": cmd_plan, "init": cmd_init, "mode": cmd_mode, "eval": cmd_ev
             "evidence": cmd_evidence, "review": cmd_review, "critic": cmd_critic, "approach": cmd_approach,
             "arbiter": cmd_arbiter, "arbitrate": cmd_arbitrate, "check": cmd_check, "claim": cmd_claim,
             "memory": cmd_memory, "codemap": cmd_codemap, "swarm": cmd_swarm, "drive": cmd_drive, "update": cmd_update,
-            "permissions": cmd_permissions, "yolo": cmd_permissions, "slot": cmd_slot, "probe": cmd_probe, "simulate": cmd_simulate, "skim": cmd_skim, "sentinel": cmd_sentinel, "compact": cmd_compact, "stencil": cmd_stencil, "openspec": cmd_openspec, "ontology": cmd_ontology, "truth": cmd_truth}
+            "permissions": cmd_permissions, "yolo": cmd_permissions, "slot": cmd_slot, "probe": cmd_probe, "simulate": cmd_simulate, "skim": cmd_skim, "sentinel": cmd_sentinel, "compact": cmd_compact, "stencil": cmd_stencil, "openspec": cmd_openspec, "ontology": cmd_ontology, "truth": cmd_truth, "rewind": cmd_rewind}
 
 
 def main(argv: list[str] | None = None) -> int:

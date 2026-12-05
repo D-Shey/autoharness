@@ -459,6 +459,13 @@ AutoHarness integrates key architectural innovations from Google Research's **Ha
 - **Hindsight Replay & Offline Run Pruning**: `lessons.extract_hindsight_lessons` surfaces `failed -> passed` recovery transitions at `teardown`, while `runs.summary` includes `pruned_runs` folding older runs.
 - **Deterministic Step Enforcement & State-Bound Verification**: `cmd_brief` records `enforced_steps` (`sentinel.enforce_required_steps`), `evidence.add` attaches `inputs_digest` and `visual_check` (`verify_visual_artifact`) for `.svg`/`.png` deliverables, and `critic_prompt` includes `qa_handoff` packets.
 
+### 19. Durable Checkpointing, Non-Git File Rewind, Blast-Radius & Lazy MCP Skills
+- **Non-Git File Rewind (`autoharness rewind`)**: `transactions.py` provides `snapshot_files`, `list_snapshots`, and `rewind_snapshot` for atomic workspace snapshots and rollback without requiring Git.
+- **SQLite Durable Checkpoints & 16×9 Stencil Grid**: `drive.py` adds `CheckpointStore` on stdlib `sqlite3` with state-machine transition validation (`VALID_CHECKPOINT_TRANSITIONS`) and convergence regression checks; `stencil.py` adds `grid_16x9` extraction and `compute_grid_convergence`.
+- **AST Blast-Radius, ThreatDefence Signatures & Boundary Contracts**: `consequence.py` adds transitive Python import blast-radius analysis (`compute_ast_blast_radius`, including relative imports) and `AGENTIC_THREAT_SIGNATURES` command scanning; `swarm.py` adds `validate_boundary_contracts`.
+- **Skill ROI Telemetry**: `telemetry.py` (`compute_skill_roi`) and `lessons.py` (`skill_roi_recommendations`) correlate installed skills with verification pass rates, critic findings, `outcomes.json`, and `insights.json`.
+- **Lazy Skills over MCP & Elicitation**: `gateway.py` exposes `harness_skills_list`, `harness_skill_load` (compact metadata discovery and on-demand section loading), and `harness_elicit` (`elicitation/create` protocol round-trip with client capability tracking).
+
 ## Security in short
 
 - Only what passed the trust check, or what the user said "yes" to, is installed.

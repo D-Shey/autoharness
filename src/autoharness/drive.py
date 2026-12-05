@@ -11,9 +11,11 @@ Provides:
 """
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -403,6 +405,19 @@ def run_drive_loop(
         state["current_task"] = None
         save_drive_state(project_root, state)
 
+        # Record durable SQLite checkpoint for step recovery
+        try:
+            cp_store = CheckpointStore(project_root)
+            cp_store.record_checkpoint(
+                session_id=session_id,
+                step_id=str(fid),
+                status="done" if (task_passed and regression_passed) else "failed",
+                metric_score=1.0 if (task_passed and regression_passed) else 0.0,
+                metadata={"text": ftext[:120]},
+            )
+        except (sqlite3.Error, ValueError, OSError) as cp_err:
+            state.setdefault("checkpoint_errors", []).append(str(cp_err))
+
     state["status"] = "completed"
     save_drive_state(project_root, state)
 
@@ -414,3 +429,131 @@ def run_drive_loop(
         "failed": failed_items,
         "remaining_queue_length": len(get_drive_queue(project_root)),
     }
+
+
+# --- Durable SQLite Checkpoint State Machine (LoopX pattern) ---
+
+
+VALID_CHECKPOINT_TRANSITIONS: dict[str, set[str]] = {
+    "pending": {"running", "hibernated", "done", "failed"},
+    "running": {"hibernated", "done", "failed"},
+    "hibernated": {"running", "done", "failed"},
+    "done": {"running"},
+    "failed": {"running", "hibernated"},
+}
+
+
+class CheckpointStore:
+    """Zero-dependency SQLite checkpoint store for durable long-horizon drive/refinement loops."""
+
+    def __init__(self, project_root: Path):
+        self.db_path = project_root / ".autoharness" / "drive_checkpoints.db"
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(self.db_path)
+
+    def _init_schema(self) -> None:
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS checkpoints (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        session_id TEXT NOT NULL,
+                        step_id TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        metric_score REAL,
+                        metadata_json TEXT,
+                        created_at REAL NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, id)"
+                )
+
+    def record_checkpoint(
+        self,
+        session_id: str,
+        step_id: str,
+        status: str,
+        metric_score: float | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> int:
+        if status not in VALID_CHECKPOINT_TRANSITIONS:
+            raise ValueError(f"Invalid checkpoint status: {status}")
+        with closing(self._connect()) as conn:
+            with conn:
+                prev = conn.execute(
+                    "SELECT status FROM checkpoints WHERE session_id = ? AND step_id = ? ORDER BY id DESC LIMIT 1",
+                    (session_id, step_id),
+                ).fetchone()
+                if prev is not None and status not in VALID_CHECKPOINT_TRANSITIONS.get(prev[0], set()):
+                    raise ValueError(f"Invalid checkpoint transition for {step_id}: {prev[0]} -> {status}")
+                cur = conn.execute(
+                    """
+                    INSERT INTO checkpoints (session_id, step_id, status, metric_score, metadata_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session_id,
+                        step_id,
+                        status,
+                        metric_score,
+                        json.dumps(metadata or {}, ensure_ascii=False),
+                        time.time(),
+                    ),
+                )
+                return int(cur.lastrowid or 0)
+
+    def list_checkpoints(self, session_id: str) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, session_id, step_id, status, metric_score, metadata_json, created_at
+                FROM checkpoints
+                WHERE session_id = ?
+                ORDER BY id ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "session_id": r[1],
+                "step_id": r[2],
+                "status": r[3],
+                "metric_score": r[4],
+                "metadata": json.loads(r[5] or "{}"),
+                "created_at": r[6],
+            }
+            for r in rows
+        ]
+
+    def get_latest_checkpoint(self, session_id: str) -> dict[str, Any] | None:
+        items = self.list_checkpoints(session_id)
+        return items[-1] if items else None
+
+    def check_convergence_regression(
+        self,
+        session_id: str,
+        new_score: float,
+        tolerance: float = 0.02,
+    ) -> dict[str, Any]:
+        """Return whether new_score regresses below the best recorded checkpoint score."""
+        scores = [
+            cp["metric_score"]
+            for cp in self.list_checkpoints(session_id)
+            if cp["metric_score"] is not None
+        ]
+        if not scores:
+            return {"regressed": False, "best_score": new_score, "delta": 0.0}
+        best = max(scores)
+        delta = round(new_score - best, 4)
+        return {
+            "regressed": new_score < (best - tolerance),
+            "best_score": best,
+            "delta": delta,
+        }

@@ -103,6 +103,85 @@ def summary(root: Path, task_id: str) -> dict[str, Any]:
             "cli_max_seconds": round(max(durations), 4) if durations else 0.0,
         }
 
-    # Add Swarm DAG telemetry
+    # Add Swarm DAG telemetry and Skill ROI
     base["swarm"] = swarm_telemetry(root)
+    base["skill_roi"] = compute_skill_roi(root)
     return base
+
+
+# --- Skill ROI Telemetry (Chakshu pattern) ---
+
+
+def compute_skill_roi(root: Path) -> dict[str, Any]:
+    """Correlate installed/used skills with verification pass rates and critic findings across tasks."""
+    tasks_dir = root / ".autoharness" / "tasks"
+    if not tasks_dir.is_dir():
+        return {"skills": {}, "total_tasks_scanned": 0}
+
+    stats: dict[str, dict[str, Any]] = {}
+    scanned = 0
+    for task_dir in sorted(tasks_dir.iterdir()):
+        if not task_dir.is_dir():
+            continue
+        task_json = task_dir / "task.json"
+        if not task_json.is_file():
+            continue
+        try:
+            tdata = json.loads(task_json.read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+
+        scanned += 1
+        used_skills: set[str] = set()
+        lock_file = task_dir / "skills.lock.json"
+        if lock_file.is_file():
+            try:
+                ldata = json.loads(lock_file.read_text("utf-8"))
+                if isinstance(ldata, dict):
+                    used_skills.update(ldata.keys())
+                elif isinstance(ldata, list):
+                    for item in ldata:
+                        if isinstance(item, dict) and item.get("name"):
+                            used_skills.add(str(item["name"]))
+                        elif isinstance(item, str):
+                            used_skills.add(item)
+            except (OSError, ValueError):
+                pass
+        for s in tdata.get("planned_skills") or []:
+            if isinstance(s, str) and s:
+                used_skills.add(s)
+
+        if not used_skills:
+            continue
+
+        runs = tdata.get("runs") or []
+        passed = sum(1 for r in runs if isinstance(r, dict) and r.get("passed"))
+        failed = sum(1 for r in runs if isinstance(r, dict) and r.get("passed") is False)
+        reviews = tdata.get("reviews") or []
+        critic_issues = sum(
+            1 for rev in reviews
+            if isinstance(rev, dict) and rev.get("worst") in ("minor", "major", "blocker")
+        )
+
+        for skill_name in used_skills:
+            entry = stats.setdefault(
+                skill_name,
+                {"tasks_used": 0, "verify_passed": 0, "verify_failed": 0, "critic_issues": 0},
+            )
+            entry["tasks_used"] += 1
+            entry["verify_passed"] += passed
+            entry["verify_failed"] += failed
+            entry["critic_issues"] += critic_issues
+
+    for entry in stats.values():
+        total_runs = entry["verify_passed"] + entry["verify_failed"]
+        pass_rate = round(entry["verify_passed"] / total_runs, 4) if total_runs > 0 else 1.0
+        entry["pass_rate"] = pass_rate
+        if entry["tasks_used"] >= 2 and pass_rate < 0.6:
+            entry["roi_verdict"] = "review_needed"
+        elif total_runs > 0 and pass_rate >= 0.85 and entry["critic_issues"] == 0:
+            entry["roi_verdict"] = "high"
+        else:
+            entry["roi_verdict"] = "neutral"
+
+    return {"skills": stats, "total_tasks_scanned": scanned}

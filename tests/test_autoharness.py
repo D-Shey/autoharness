@@ -1543,6 +1543,7 @@ def test_gateway_serve_end_to_end(project):
             "harness_compact_session", "harness_check_prompt_cache", "harness_session_status",
             "harness_circuit_status", "harness_openspec_status", "harness_openspec_sync",
             "harness_ontology", "harness_truth_audit",
+            "harness_skills_list", "harness_skill_load", "harness_elicit",
         ]
 
         approved_servers(project, {"fake": FAKE_CFG})

@@ -904,4 +904,30 @@ def cmd_truth(args, project, catalog) -> int:
     return 0
 
 
+def cmd_rewind(args, project, catalog) -> int:
+    from autoharness import transactions
+
+    action = getattr(args, "action", "list") or "list"
+    try:
+        if action == "snapshot":
+            raw_paths = list(getattr(args, "paths", []) or [])
+            if not raw_paths:
+                out({"status": "error", "error": "snapshot requires at least one file path"})
+                return 1
+            paths = [Path(p) for p in raw_paths]
+            snap = transactions.snapshot_files(project.root, paths, label=getattr(args, "label", "") or "")
+            out({"status": "ok", "snapshot": snap})
+            return 0
+        if action == "apply":
+            res = transactions.rewind_snapshot(project.root, snapshot_id=getattr(args, "id", "") or "")
+            out(res)
+            return 0
+        snaps = transactions.list_snapshots(project.root)
+        out({"status": "ok", "count": len(snaps), "snapshots": snaps})
+        return 0
+    except (OSError, ValueError) as e:
+        out({"status": "error", "error": str(e)})
+        return 1
+
+
 __all__ = [name for name in globals() if not name.startswith("__")]

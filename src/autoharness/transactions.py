@@ -15,6 +15,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+import uuid
 
 _guard = threading.Lock()
 _locks: dict[str, threading.RLock] = {}
@@ -137,3 +138,118 @@ def commit(root: Path, updates: dict[Path, str]) -> None:
         journal = _directory(root) / 'pending.json'
         atomic_write(journal, json.dumps({'files': entries}).encode('utf-8'))
         recover(root)
+
+
+# --- Workspace File Rewind Snapshots (DeepSeek-Reasonix-rs pattern) ---
+
+_MAX_REWIND_SNAPSHOTS = 20
+
+
+def _snapshots_file(root: Path) -> Path:
+    return _directory(root) / 'rewind_snapshots.json'
+
+
+def _load_snapshots(root: Path) -> list[dict]:
+    path = _snapshots_file(root)
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text('utf-8'))
+        return list(data) if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def snapshot_files(root: Path, paths: list[Path], label: str = '') -> dict:
+    """Capture an in-place snapshot of workspace files for non-Git file rewind."""
+    root_resolved = root.resolve()
+    with locked(root_resolved):
+        files_state: dict[str, dict] = {}
+        for raw in paths:
+            p = raw if raw.is_absolute() else (root_resolved / raw)
+            rel = p.resolve().relative_to(root_resolved).as_posix()
+            target = _target(root_resolved, rel)
+            if target.is_dir():
+                raise OSError(f'cannot snapshot directory: {rel}')
+            if target.is_file():
+                raw_bytes = target.read_bytes()
+                files_state[rel] = {
+                    'exists': True,
+                    'sha256': _digest(raw_bytes),
+                    'content_b64': base64.b64encode(raw_bytes).decode('ascii'),
+                }
+            else:
+                files_state[rel] = {'exists': False, 'sha256': None, 'content_b64': None}
+
+        snapshots = _load_snapshots(root_resolved)
+        snap_id = f'snap_{time.time_ns()}_{uuid.uuid4().hex[:6]}'
+        entry = {
+            'id': snap_id,
+            'label': label,
+            'created_at': time.time(),
+            'files': files_state,
+        }
+        snapshots.append(entry)
+        if len(snapshots) > _MAX_REWIND_SNAPSHOTS:
+            snapshots = snapshots[-_MAX_REWIND_SNAPSHOTS:]
+        atomic_write(_snapshots_file(root_resolved), json.dumps(snapshots).encode('utf-8'))
+        return {'id': snap_id, 'label': label, 'file_count': len(files_state), 'files': sorted(files_state)}
+
+
+def list_snapshots(root: Path) -> list[dict]:
+    """Return metadata of stored file-rewind snapshots (newest last)."""
+    snapshots = _load_snapshots(root.resolve())
+    return [
+        {
+            'id': s['id'],
+            'label': s.get('label', ''),
+            'created_at': s.get('created_at'),
+            'files': sorted(s.get('files', {})),
+        }
+        for s in snapshots
+    ]
+
+
+def rewind_snapshot(root: Path, snapshot_id: str = '') -> dict:
+    """Restore workspace files to the latest (or specified) snapshot without Git."""
+    root_resolved = root.resolve()
+    with locked(root_resolved):
+        snapshots = _load_snapshots(root_resolved)
+        if not snapshots:
+            raise OSError('no file-rewind snapshots recorded for this workspace')
+        target_snap = None
+        if snapshot_id:
+            for s in snapshots:
+                if s['id'] == snapshot_id:
+                    target_snap = s
+                    break
+            if target_snap is None:
+                raise OSError(f'snapshot not found: {snapshot_id}')
+        else:
+            target_snap = snapshots[-1]
+
+        restored: list[str] = []
+        deleted: list[str] = []
+        for rel, state in target_snap.get('files', {}).items():
+            path = _target(root_resolved, rel)
+            if state.get('exists'):
+                if path.is_dir():
+                    raise OSError(f'cannot overwrite directory during rewind: {rel}')
+                data = base64.b64decode(state['content_b64'], validate=True)
+                if not path.exists() or path.read_bytes() != data:
+                    atomic_write(path, data)
+                    restored.append(rel)
+            else:
+                if path.is_dir():
+                    raise OSError(f'cannot remove directory during rewind: {rel}')
+                if path.exists():
+                    path.unlink()
+                    deleted.append(rel)
+
+        return {
+            'status': 'ok',
+            'snapshot_id': target_snap['id'],
+            'label': target_snap.get('label', ''),
+            'restored': sorted(restored),
+            'deleted': sorted(deleted),
+        }

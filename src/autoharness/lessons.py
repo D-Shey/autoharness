@@ -286,3 +286,66 @@ def extract_hindsight_lessons(task: Task) -> list[dict]:
                 "lesson": f"Component {target} failed {len(failed)} time(s) without recovery.",
             })
     return extracted
+
+
+def skill_roi_recommendations(project_root: Path) -> dict:
+    """Correlate Skill ROI telemetry with recorded lessons/outcomes (Chakshu integration)."""
+    from autoharness import telemetry
+
+    roi = telemetry.compute_skill_roi(project_root)
+    skills = roi.get("skills", {})
+    recorded_insights = insights()
+
+    insights_by_skill: dict[str, int] = {}
+    for ins in recorded_insights:
+        sk = ins.get("skill")
+        if sk:
+            insights_by_skill[str(sk)] = insights_by_skill.get(str(sk), 0) + int(ins.get("confirmed", 0))
+
+    recommendations: list[dict] = []
+    for skill_name, stats in sorted(skills.items()):
+        verdict = stats.get("roi_verdict", "neutral")
+        short_name = skill_name.split(":", 1)[-1]
+        confirmed_ins = insights_by_skill.get(skill_name, 0) + (
+            insights_by_skill.get(short_name, 0) if short_name != skill_name else 0
+        )
+        if confirmed_ins == 0:
+            for ins in recorded_insights:
+                if not ins.get("skill") and short_name and short_name.lower() in str(ins.get("text", "")).lower():
+                    confirmed_ins += int(ins.get("confirmed", 0))
+        out_rec = record("skill", short_name) or record("skill", skill_name)
+        friction_count = int(out_rec.get("friction", 0))
+        removed_count = int(out_rec.get("removed", 0))
+        kept_count = int(out_rec.get("kept", 0))
+        stats["confirmed_insights"] = confirmed_ins
+        stats["outcomes"] = out_rec
+
+        has_outcome_warning = bool(out_rec.get("note")) or friction_count > kept_count or removed_count > kept_count
+        if verdict == "review_needed" or has_outcome_warning:
+            recommendations.append({
+                "skill": skill_name,
+                "action": "audit_or_refine",
+                "pass_rate": stats.get("pass_rate", 0.0),
+                "critic_issues": stats.get("critic_issues", 0),
+                "confirmed_insights": confirmed_ins,
+                "outcomes": out_rec,
+                "reason": (
+                    f"Skill {skill_name} has pass_rate={stats.get('pass_rate')} "
+                    f"across {stats.get('tasks_used')} tasks (outcomes={out_rec})."
+                ),
+            })
+        elif verdict == "high" or (confirmed_ins > 0 and not has_outcome_warning):
+            recommendations.append({
+                "skill": skill_name,
+                "action": "keep_promoted",
+                "pass_rate": stats.get("pass_rate", 1.0),
+                "critic_issues": stats.get("critic_issues", 0),
+                "confirmed_insights": confirmed_ins,
+                "outcomes": out_rec,
+                "reason": f"Skill {skill_name} shows high ROI (pass_rate={stats.get('pass_rate')}, confirmed_insights={confirmed_ins}).",
+            })
+    return {
+        "total_tasks_scanned": roi.get("total_tasks_scanned", 0),
+        "skills": skills,
+        "recommendations": recommendations,
+    }
