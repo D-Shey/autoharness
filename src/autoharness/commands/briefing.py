@@ -49,10 +49,16 @@ def _check_domains(text: str, planned: list[str], candidates: str, searches: lis
         if how == "create" and name not in planned:
             raise HarnessError(f"area `{m['area'].strip()}` creates `{name}`: name it in --gaps too "
                                f"(`create {name}: <capability>`)")
-        found = next((s.get("results", []) for s in searches if s["query"].strip().lower() == query), [])
-        real = (how == "skill" and (library.exists(name) or name in kept or name in have)) or (
+        bare_name = name[6:] if (how == "skill" and name.lower().startswith("local:")) else name
+        found = [
+            r
+            for s in searches
+            if s["query"].strip().lower() == query
+            for r in s.get("results", [])
+        ]
+        real = (how == "skill" and (library.exists(bare_name) or bare_name in kept or bare_name in have)) or (
             how == "mcp" and (name.lower() in builtin_lower or name.lower() in have_mcp_lower or local_mcp_name(name).lower() in have_mcp_lower)) or any(
-            r.lower() == name.lower() or re.search(rf"[@/]{re.escape(name.lower())}$", r.lower()) for r in found)
+            r.lower() in (name.lower(), bare_name.lower()) or re.search(rf"[@/]{re.escape(bare_name.lower())}$", r.lower()) for r in found)
         if how in ("skill", "mcp") and not real:
             raise HarnessError(f"area `{m['area'].strip()}`: `{name}` is not among what the search `{query}` found"
                                + (" nor a skill you have (your library, kept in this project, or the agent's project, user "
@@ -61,7 +67,10 @@ def _check_domains(text: str, planned: list[str], candidates: str, searches: lis
                                + ": name a "
                                f"{how} that search returned (" + (", ".join(found) or "it found nothing") + "), "
                                "or create the skill (`create <skill-name>`)")
-        if how in ("skill", "mcp") and not re.search(rf"{re.escape(name)}\s*:\s*take\b", candidates, re.IGNORECASE):
+        if how in ("skill", "mcp") and not (
+            re.search(rf"{re.escape(name)}\s*:\s*take\b", candidates, re.IGNORECASE)
+            or (bare_name != name and re.search(rf"{re.escape(bare_name)}\s*:\s*take\b", candidates, re.IGNORECASE))
+        ):
             raise HarnessError(f"area `{m['area'].strip()}` is covered by `{name}`: name it in --candidates as "
                                f"`{name}: take, <why>`")
     return "; ".join(entries)
@@ -204,8 +213,16 @@ def cmd_brief(args, project, catalog):
                                f"name it in --candidates as `{name}: take, <why>`, drop it from --gaps, and edit "
                                f"{project.agent.skills_dir}/{name}/SKILL.md in place with what this task teaches")
     _check_constraints(args.constraints, task)
+    all_searches = list(task.info().get("searches", []))
+    for d in task.info().get("discovery", []):
+        if "query" in d and "results" in d and "error" not in d and "skipped" not in d:
+            all_searches.append({
+                "kind": d.get("kind", ""),
+                "query": d["query"],
+                "results": [r["name"] if isinstance(r, dict) else str(r) for r in d.get("results", [])],
+            })
     domains = cli_ref("_check_domains", _check_domains)(args.domains, planned, args.candidates,
-                                                        task.info().get("searches", []),
+                                                        all_searches,
                                                         [b.name for b in agents.builtin_mcp(project.agent.name)], kept,
                                                         [p.parent.name for p in _agent_skills(project)],
                                                         _agent_mcp_servers(project))

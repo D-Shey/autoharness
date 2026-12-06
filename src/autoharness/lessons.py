@@ -33,7 +33,12 @@ MANY_ROUNDS = 4  # critic rounds from which the number of rounds is itself a les
 EVENTS = ("offered", "used", "kept", "removed", "smooth", "friction")
 # what the agent's harness delivers as a prompt of its own (a background command finished, a system reminder):
 # nobody typed it, so it is neither a correction nor the user's word that `teardown --accepted` waits for
-HARNESS_PROMPT = re.compile(r"\A\s*<(?:task-notification|system-reminder)\b")
+HARNESS_PROMPT = re.compile(
+    r'\A\s*(?:<(?:task-notification|system-reminder|SYSTEM_MESSAGE)\b'
+    r'|The following is a <SYSTEM_MESSAGE>'
+    r'|Task id "[^"]+" finished with result:'
+    r'|\[Message\]\s+timestamp=)'
+)
 
 
 def note_user_message(task: Task, prompt: str, started_by: str | None = None) -> None:

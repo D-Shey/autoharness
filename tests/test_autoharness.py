@@ -4316,6 +4316,32 @@ def test_a_brief_cannot_name_claude_in_chrome_without_the_extension(project, cap
     assert code != 0 and "is not among what the search" in res["error"]
 
 
+def test_brief_accepts_local_prefix_and_discovery_searches(project, capsys):
+    from autoharness import library
+    skill_dir = library.root() / "svg-noir"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: svg-noir\ndescription: SVG noir\n---\n# svg-noir\n", "utf-8")
+    cli_json(capsys, "--project", str(project.root), "init", "build a custom cli tool")
+    task = project.task()
+    task.record_discovery([
+        {"kind": "skill", "query": "svg illustration", "results": [{"name": "other/skill@x"}]},
+        {"kind": "mcp", "query": "visual", "results": [{"name": "x/playwright"}]},
+    ])
+    args = [
+        "--goal", "1. Build svg",
+        "--inputs", "none",
+        "--expects", "none: simple",
+        "--domains", "figures: skill local:svg-noir (searched: svg illustration); inspection: mcp playwright (searched: visual)",
+        "--method", "steps: https://example.com/guide; searched: svg illustration",
+        "--constraints", "none",
+        "--verify", "pytest",
+        "--candidates", "local:svg-noir: take, local skill; playwright: take, mcp",
+        "--gaps", "none: covered",
+    ]
+    code, res = cli_json(capsys, "--project", str(project.root), "brief", *args)
+    assert code == 0 and res["status"] == "ok", res
+
+
 def test_set_session_state_is_atomic(monkeypatch):
     calls = []
     from autoharness import transactions

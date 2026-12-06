@@ -5,11 +5,16 @@ import json
 import sys
 from typing import Any
 
+from autoharness.errors_log import log_error
+
 EXIT_APPROVAL = 3
 
 
 def out(data) -> None:
-    """Serialize a JSON payload to stdout."""
+    """Serialize a JSON payload to stdout and log errors to `.autoharness/errors.log`."""
+    if isinstance(data, dict) and (data.get("status") == "error" or (data.get("error") and data.get("status") not in ("ok", "passed"))):
+        err_msg = str(data.get("error") or json.dumps(data, ensure_ascii=False))
+        log_error(err_msg)
     sys.stdout.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 

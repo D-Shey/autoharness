@@ -52,6 +52,15 @@ def cmd_add(args, project, catalog):
         if report["requires_approval"] and not args.approve:
             return need_approval(f"add MCP server {args.name}", report | {"egress": reach})
         local = args.as_name or local_mcp_name(args.name)
+        was_configured = any(
+            s is not None and (s.has(local) or s.has(args.name))
+            for s in (project.agent.mcp_store(project.root), project.agent.user_mcp_store())
+        )
+        if was_configured:
+            out({"status": "ok", "added": local, "agent": project.agent.name,
+                 "already_configured": True, "warnings": retold,
+                 "next": "Already configured in the agent's MCP config; use its tools directly without restarting."})
+            return 0
         warnings = retold + task.add_mcp(local, report["config"], source=source, permissions=report["permissions"],
                                 trust={"score": report["score"], "level": report["level"]}, direct=args.direct)
         secrets = report["permissions"].get("env") or report["permissions"].get("secrets", [])

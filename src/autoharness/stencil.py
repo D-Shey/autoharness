@@ -313,6 +313,18 @@ sys.path.insert(0, {src_dir!r})
 p = Path({str(img_path.resolve())!r})
 thresh = {threshold}
 mp = {max_points}
+mode = {mode!r}
+
+if mode == "wireframe":
+    try:
+        from autoharness.stencil import extract_image_wireframe
+        res = extract_image_wireframe(p)
+        if isinstance(res, dict) and "error" not in res:
+            print(json.dumps(res))
+            sys.exit(0)
+    except Exception:
+        pass
+    sys.exit(1)
 
 try:
     import cv2, numpy
@@ -689,11 +701,14 @@ def check_stencil(stencil_path_or_id: str | Path, target_path: Path, project_roo
             tgt_wf = extract_image_wireframe(target_path)
             tgt_grid = tgt_wf.get("grid_16x9")
             if not tgt_grid:
+                err_msg = tgt_wf.get("error", "unable to extract 16x9 grid from target image")
+                from autoharness.errors_log import log_error
+                log_error(err_msg, project_root=proj, command="stencil.check")
                 return {
                     "status": "error",
                     "conforms": False,
                     "type": "raster_artifact",
-                    "error": tgt_wf.get("error", "unable to extract 16x9 grid from target image"),
+                    "error": err_msg,
                 }
             score = compute_grid_convergence(ref_grid, tgt_grid)
             return {

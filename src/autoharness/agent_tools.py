@@ -7,7 +7,7 @@ from pathlib import Path
 
 from autoharness import agents, library
 
-DOMAIN = re.compile(r"^(?P<area>[^:]+):\s*(?P<how>skill|mcp|create)\s+(?P<name>[\w@./-]+)[^(]*"
+DOMAIN = re.compile(r"^(?P<area>[^:]+):\s*(?P<how>skill|mcp|create)\s+(?P<name>[\w@.:/-]+)[^(]*"
                     r"\(\s*searched:\s*(?P<query>[^)]+)\)\s*$", re.IGNORECASE)
 
 
@@ -69,7 +69,8 @@ def _skills_not_installed(project, task, templates: bool = True) -> list[str]:
     for entry in task.info().get("brief", {}).get("domains", "").split(";"):
         m = DOMAIN.match(entry.strip())
         if m and m["how"].lower() == "skill":
-            name = m["name"].split("@")[-1]
+            raw_skill = m["name"].strip()
+            name = raw_skill[6:] if raw_skill.lower().startswith("local:") else raw_skill.split("@")[-1]
             if name not in have and not library.exists(name) and name not in task.info().get("planned_skills", []):
                 missing.append(f"area `{m['area'].strip()}` is covered by skill `{m['name']}`, not installed: "
                                f"`autoharness inspect skill {m['name']}`, then `autoharness add skill {m['name']}`; if it "

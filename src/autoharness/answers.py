@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 import secrets
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -81,9 +82,12 @@ def read(task: Task, path: Path, kind: str, subject: str) -> dict:
     "closer", "source"}.
 
     The id must have been issued for the latest prompt of this kind about this subject, and not used."""
-    if not path.is_file():
+    if str(path) == "-":
+        text = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace").strip()
+    elif not path.is_file():
         raise HarnessError(f"no such answer file: {path}")
-    text = path.read_text("utf-8", errors="replace").strip()
+    else:
+        text = path.read_text("utf-8", errors="replace").strip()
     m = ID_LINE.search(text)
     if not m:
         raise HarnessError("the answer has no ANSWER-ID line: save the reviewer's own answer, unedited, "
@@ -142,7 +146,8 @@ def read(task: Task, path: Path, kind: str, subject: str) -> dict:
             "closer": closer[-1] if closer else "",
             "accept": (lambda m: {"accept": m[-1][0].lower(), "why": m[-1][1].strip()} if m else {})(
                 ACCEPT_LINE.findall(text)),
-            "source": str(path)}
+            "source": str(path),
+            "raw_text": text}
 
 
 def items(body: str) -> list[str]:
@@ -188,7 +193,10 @@ def consume(task: Task, answer: dict) -> str:
     dest = task.dir / "answers"
     dest.mkdir(exist_ok=True)
     kept = dest / f"{answer['kind']}-{answer['id']}.txt"
-    shutil.copyfile(answer["source"], kept)
+    if answer["source"] == "-" or not Path(answer["source"]).is_file():
+        kept.write_text(answer.get("raw_text", "") + "\n", "utf-8")
+    else:
+        shutil.copyfile(answer["source"], kept)
     ids = task.info().get("answer_ids", {})
     ids[answer["id"]] |= {"used": time.strftime("%Y-%m-%dT%H:%M:%S"), "file": str(kept)}
     task._update_info(answer_ids=ids)

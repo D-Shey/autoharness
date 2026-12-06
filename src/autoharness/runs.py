@@ -182,6 +182,9 @@ NOT_A_CHECK = ("`{command}` exits 0 whatever the code does, so it checks nothing
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
+_RASTER_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico"}
+
+
 def _dir_tree_state(root: Path, max_files: int = 20_000, max_depth: int = 12) -> str:
     h = hashlib.sha256()
     ignored = {
@@ -204,6 +207,8 @@ def _dir_tree_state(root: Path, max_files: int = 20_000, max_depth: int = 12) ->
         )
         for fn in sorted(filenames):
             p = Path(dirpath) / fn
+            if p.suffix.lower() in _RASTER_EXTS:
+                continue
             if not p.is_symlink():
                 files.append(p)
                 if len(files) >= max_files:

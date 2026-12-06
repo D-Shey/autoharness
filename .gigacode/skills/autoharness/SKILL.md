@@ -293,11 +293,11 @@ harness.
 
 - **8-Slot Modular Harness Scaffolding (Google Research Harness² Model)**:
   `autoharness slot` — inspect the 8 canonical slots (system_prompt, guardrails, memory, skills, tool_guidance, scripts, subagents, middleware).
-  `autoharness slot export` — dump the live harness slots state as structured JSON.
-  `autoharness slot diff --target <file.json>` — compute structural semantic diff against another harness state.
+  `autoharness slot export` — export a read-only inventory of observed configuration; importing it does not apply runtime changes.
+  `autoharness slot diff --target <file.json>` — compare two configuration inventories structurally.
 
 - **Propose–Probe–Compose Contrastive Loop (Without Ground Truth)**:
-  `autoharness probe -k 2` — generate K candidate harness variants, probe them in sandboxed execution, and synthesize evidence-backed improvements via behavioral contrasts (tool error/loop minimization).
+  `autoharness probe -k 2` — generate candidate proposals. Without a real runner this reports unavailable and retains the baseline without scores or fabricated traces. The Python API accepts runner_fn; this module provides no isolation or automatic runtime configuration changes.
 
 - **AST Symbol Call Graph & Blast Radius Impact Analysis**:
   `autoharness codemap <path> --impact <symbol>` — analyze direct callers, callees, transitive blast radius, and impacted test suites without consuming LLM tokens.

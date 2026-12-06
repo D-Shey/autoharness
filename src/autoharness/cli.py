@@ -578,6 +578,8 @@ def main(argv: list[str] | None = None) -> int:
     started = time.monotonic()
     before = project.active_id()
     exit_code = 1
+    from autoharness import errors_log
+    ctx_tokens = errors_log.set_context(project.root, args.cmd, task_id=getattr(args, "task_id", None) or before)
     try:
         # the hook writes only session state in ~/.autoharness, and agy runs it outside the project
         if (args.cmd == "gateway" and args.action == "serve") or (args.cmd == "eval" and args.action == "batch") \
@@ -605,7 +607,19 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as e:
         out({"status": "error", "error": f"network or filesystem error: {e}"})
         return 1
+    except Exception as e:
+        import traceback
+        errors_log.log_error(
+            f"unhandled {type(e).__name__}: {e}",
+            project_root=project.root,
+            command=args.cmd,
+            task_id=getattr(args, "task_id", None) or before,
+            kind="crash",
+            details=traceback.format_exc(),
+        )
+        raise
     finally:
+        errors_log.reset_context(ctx_tokens)
         if args.cmd != "hook" and (args.cmd != "gateway" or args.action != "serve"):
             from autoharness import telemetry
             try:
