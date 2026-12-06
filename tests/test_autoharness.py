@@ -1927,7 +1927,10 @@ def test_install_hook_for_kimi_writes_config_toml(project, capsys, tmp_path):
     assert "-m autoharness hook" in content or f'command = "{cli.HOOK_COMMAND}"' in content
 
     # replacing an older block must keep Windows paths valid TOML (re.sub eats backslashes)
-    config_file.write_text(content.replace("-m autoharness hook", "autoharness hook", 1), "utf-8")
+    from autoharness import hooks as _hooks
+    old_cmd = _hooks._toml_basic(_hooks.hook_command())
+    assert old_cmd in content
+    config_file.write_text(content.replace(old_cmd, '"old autoharness hook"', 1), "utf-8")
     code, res = cli_json(capsys, "--project", root, "--agent", "kimi", "install-hook", "--settings", str(config_file))
     assert code == 0 and res["status"] == "installed"
     import tomllib

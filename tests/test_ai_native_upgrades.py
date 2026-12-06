@@ -398,10 +398,10 @@ def test_bounded_autonomy_strict_validation_traversal_and_hook_enforcement(tmp_p
         with pytest.raises(ValueError):
             consequence.parse_autonomy_bounds(bad)
 
-    assert cli.main(["--project", str(proj_root), "init", "Bounded test", "--mode", "full"]) == 0
+    assert cli.main(["--project", str(proj_root), "--agent", "agy", "init", "Bounded test", "--mode", "full"]) == 0
     capsys.readouterr()
     assert cli.main([
-        "--project", str(proj_root), "brief",
+        "--project", str(proj_root), "--agent", "agy", "brief",
         "--goal", "Update src only",
         "--domains", "app: create demo (searched: none)",
         "--method", "clean: none",

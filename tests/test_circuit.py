@@ -40,14 +40,17 @@ def test_circuit_breaker_transitions_to_open():
     assert "is OPEN" in str(exc_info.value)
 
 
-def test_circuit_breaker_half_open_recovery():
+def test_circuit_breaker_half_open_recovery(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("autoharness.circuit.time.monotonic", lambda: now[0])
+
     breaker = CircuitBreaker("recovery-srv", failure_threshold=1, cooldown_seconds=0.05)
     with pytest.raises(RuntimeError):
         breaker.execute(lambda: (_ for _ in ()).throw(RuntimeError("down")))
     assert breaker.state == CircuitState.OPEN
 
-    # Wait for cooldown to expire
-    time.sleep(0.06)
+    # Advance clock past cooldown
+    now[0] += 0.06
     assert breaker.state == CircuitState.HALF_OPEN
     assert breaker.can_execute() is True
 
