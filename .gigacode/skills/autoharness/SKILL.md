@@ -112,9 +112,8 @@ autoharness brief --goal "<quality bar>" --inputs "<missing inputs, how you get 
   --candidates "<name>: take|skip, why; ...; searched: <queries>" \
   --gaps "create <skill-name>: <capability>; ..."   # or "none: <why tools at hand cover it>" \
   --components "<name>: <what it does / how to verify alone>; ..."   # decompose into 2-4 isolated subcomponents (or none)
-  # --fidelity "<level to judge at>" (required for work judged by eye: "stylised poster, not photographic")
+  # --fidelity "<level to judge at>" --techniques "<technique: principle; ...>" (required for visual/media work)
   # optional: --review critic|pair (pair: + a code-quality reviewer)
-  #           --techniques "<technique: principle; ...>" (domain-level professional craftsmanship techniques)
   #           --preserve "<existing behaviour that must keep working>"
 ```
 
