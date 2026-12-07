@@ -113,6 +113,7 @@ def problem(task: Task) -> tuple[str, str] | None:
     if new is None or len(re.sub(r"\s+", "", new)) >= MIN_ENTRY:
         return None
     p = path(task.project.root)
+    assert p is not None
     out, form = draft(task)
     where = "at the top, under the journal's header" if form["order"] == "newest first" else "at the bottom"
     return (f"the project keeps a journal ({p.name}) and it has no entry from this task yet: finish the draft "

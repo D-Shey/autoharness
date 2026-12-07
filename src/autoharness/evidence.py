@@ -356,14 +356,15 @@ def add(task: Task, path: Path, kind: str, note: str = "", extra: dict | None = 
         latest_stencil = next((e for e in reversed(items) if e.get("kind") == "stencil"), None)
         if latest_stencil and latest_stencil.get("file"):
             from autoharness import stencil as _stencil
-            proj_root = getattr(task, "project", None).root if getattr(task, "project", None) else task.dir.parent.parent.parent
+            task_proj = getattr(task, "project", None)
+            proj_root = task_proj.root if task_proj is not None else task.dir.parent.parent.parent
             s_chk = _stencil.check_stencil(latest_stencil["file"], dest, project_root=proj_root)
             item["stencil_check"] = s_chk
             if s_chk.get("conforms") is False:
                 task.log(f"stencil check FAILED for #{item['n']}: {s_chk.get('error', 'non-conforming')}")
         item["inputs_digest"] = compute_inputs_digest([dest], extra={"kind": kind, "sha256": item["sha256"]})
     # a round is one whole result and its close-ups or parts; with images the author may not say which is which
-    if kind in ("result", "component") and (closeup or (not item.get("proof") and _is_closeup(size, whole))):
+    if kind in ("result", "component") and whole is not None and (closeup or (not item.get("proof") and _is_closeup(size, whole))):
         item["closeup"] = whole["n"]
     # a result byte for byte the same as a reference may be the reference handed in as the result:
     # recorded, so the author is warned and the critic is told, not refused (a faithful copy can be)
@@ -378,9 +379,11 @@ def add(task: Task, path: Path, kind: str, note: str = "", extra: dict | None = 
     if kind == "reference":
         try:
             from autoharness import stencil
-            proj_root = getattr(task, "project", None).root if getattr(task, "project", None) else task.dir.parent.parent.parent
-            s_res = stencil.scan_stencil(dest, project_root=proj_root, mode="auto", task=task)
+            task_proj = getattr(task, "project", None)
+            proj_root = task_proj.root if task_proj is not None else task.dir.parent.parent.parent
+            s_res = stencil.scan_stencil(dest, project_root=proj_root, mode="auto")
             if s_res.get("status") == "ok":
+                add(task, Path(s_res["file"]), "stencil", note=f"Auto-scanned stencil from {dest.name}")
                 item["stencil_id"] = s_res["stencil_id"]
                 item["stencil_mode"] = s_res["mode"]
                 item["stencil_file"] = s_res["file"]
@@ -397,16 +400,7 @@ def add(task: Task, path: Path, kind: str, note: str = "", extra: dict | None = 
     return item
 
 
-def _git(root: Path, *args: str, ok=(0,)) -> bytes:
-    """git's output as bytes: a patch must keep its line endings to stay appliable."""
-    try:
-        proc = subprocess.run(["git", *args], cwd=root, capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
-    except subprocess.TimeoutExpired as e:
-        raise HarnessError(f"git {' '.join(args)} timed out after {e.timeout}s") from e
-    if proc.returncode not in ok:
-        err = proc.stderr.decode("utf-8", "replace").strip()[-400:]
-        raise HarnessError(f"git {' '.join(args)} failed: {err}")
-    return proc.stdout
+from autoharness.state_primitives import _git, tree_state  # noqa: F401 - re-exported for callers
 
 
 def git_diff(root: Path, base: str = "HEAD") -> tuple[bytes, list[str], list[str]]:
@@ -427,23 +421,6 @@ def git_diff(root: Path, base: str = "HEAD") -> tuple[bytes, list[str], list[str
         # --no-index exits 1 when the files differ, which they always do against /dev/null
         patch += _git(root, "diff", "--binary", "--no-index", "--", "/dev/null", rel, ok=(0, 1))
     return patch, untracked, nested
-
-
-def tree_state(root: Path, base_sha: str) -> str:
-    """A fingerprint of what the working tree holds for every path changed since `base_sha`. It stays
-    the same when those changes are committed, and moves when any of them is edited again."""
-    own = ":(exclude).autoharness"
-    # --relative: paths from the project root, like ls-files below, also when it is a subdirectory of the repo
-    paths = set(p for p in _git(root, "diff", "--relative", "--name-only", "-z", base_sha, "--", ".", own)
-                .decode("utf-8", "replace").split("\0") if p)
-    paths |= set(p for p in _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", ".", own)
-                 .decode("utf-8", "replace").split("\0") if p and not p.endswith("/"))
-    h = hashlib.sha256()
-    for rel in sorted(paths):
-        f = root / rel
-        digest = hashlib.sha256(f.read_bytes()).hexdigest() if f.is_file() else "-"
-        h.update(f"{rel}\0{digest}\n".encode("utf-8"))
-    return h.hexdigest()
 
 
 _DRA_DEBUG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -532,7 +509,7 @@ def add_diff(task: Task, root: Path, base: str = "HEAD", note: str = "") -> dict
 
     residue = analyze_diff_residue(patch)
 
-    extra_data = {
+    extra_data: dict[str, Any] = {
         "untracked": untracked,
         "base": base,
         "base_sha": base_sha,
@@ -581,36 +558,14 @@ def top_issue(diff: str) -> str:
     return re.sub(r"^\s*1[.)]?\s*", "", first).strip()
 
 
-# the labels a critic puts on almost every point: two points sharing only these are not the same problem
-TAG_WORDS = {"severity", "major", "minor", "blocker", "fixable", "unfixable", "yes", "none", "critical",
-             "priority", "high", "medium", "low", "still", "issue", "problem"}
-
-
-def _content_stems(item: str) -> set[str]:
-    return text.stems(" ".join(w for w in text.words(item) if w not in TAG_WORDS))
-
-
-def same_issue(a: str, b: str) -> bool:
-    """Half the words of the shorter text are in the other, and more than one word unless it has only one:
-    a two-word name sharing just "hand" with a long point is another problem. Severity labels do not count."""
-    sa, sb = _content_stems(a), _content_stems(b)
-    shared = len(sa & sb)
-    return bool(sa and sb) and shared / min(len(sa), len(sb)) >= 0.5 and (shared >= 2 or min(len(sa), len(sb)) == 1)
-
-
-LEADING_TAGS = re.compile(r"^(?:\s*(?:\[[^\]]*\]|\([^)]*\)|\*\*|__))+")
-
-
-def headline(item: str) -> str:
-    """The name of a listed problem, without the tags a critic puts in front (`[severity: major, ...]`) and the
-    details it adds after a colon, comma or bracket."""
-    return re.split(r"[:,(\[;]|\s[-–—]\s", LEADING_TAGS.sub("", item), maxsplit=1)[0].strip(" *_")
-
-
-def same_problem(a: str, b: str) -> bool:
-    """Two listed items name the same problem: critics describe it in new words each round, so the
-    details differ while the headline stays."""
-    return same_issue(headline(a), headline(b)) or same_issue(LEADING_TAGS.sub("", a), LEADING_TAGS.sub("", b))
+from autoharness.rulings import (  # noqa: F401 - re-exported for callers
+    LEADING_TAGS,
+    TAG_WORDS,
+    _content_stems,
+    headline,
+    same_issue,
+    same_problem,
+)
 
 
 def issues(diff: str) -> list[str]:
@@ -1177,7 +1132,10 @@ def round_results(task: Task) -> list[dict]:
     after = max(critics[-1].get("round_results", [critics[-1]["result"]])) if critics else 0
     results = [e for e in info.get("evidence", []) if e["kind"] == "result"]
     fresh = [e for e in results if e["n"] > after]
-    return _one_view(results, fresh) if fresh else [latest(task, "result")]
+    if fresh:
+        return _one_view(results, fresh)
+    last_res = latest(task, "result")
+    return [last_res] if last_res is not None else []
 
 
 def best_earlier(task: Task, current: dict) -> dict | None:
@@ -1398,6 +1356,11 @@ Name what would fix it at the target fidelity. Then look at the whole again: if 
 the whole worse, that is a difference of its own. Then give your full list as below.
 """
     last_round = critics[-1]["round"] if critics else 0
+    if len(info.get("reviews", [])) > 1:
+        from autoharness import context_pruning
+        folded = context_pruning.format_folded_context(info)
+        if folded:
+            focused += f"\n{folded}\n"
     checked = [a for a in info.get("arbitrations", []) if a.get("checked") and a["after_round"] >= last_round]
     if checked:
         focused += "\nThe arbiter's fix came with a measurable check:\n" + "\n".join(

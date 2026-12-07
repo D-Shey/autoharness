@@ -10,8 +10,10 @@ from __future__ import annotations
 import ast
 import re
 from collections import Counter
+from collections.abc import Sequence, Set as AbstractSet
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 
 LEVELS = ((70, "high"), (45, "medium"), (0, "low"))
 
@@ -56,7 +58,7 @@ def _config_from_package(pkg: dict) -> tuple[dict | None, list[str]]:
     passed = [v["name"] for v in pkg.get("environmentVariables", []) if v.get("isRequired") or v.get("isSecret")]
     env = {name: f"${{{name}}}" for name in passed}
     if kind == "npm":
-        cfg = {"command": "npx", "args": ["-y", f"{ident}@{version}" if version else ident]}
+        cfg: dict[str, Any] = {"command": "npx", "args": ["-y", f"{ident}@{version}" if version else ident]}
     elif kind == "pypi":
         cfg = {"command": "uvx", "args": [f"{ident}=={version}" if version else ident]}
     elif kind == "oci":
@@ -88,7 +90,7 @@ def _dns_publisher(ns: str, trusted_namespaces: dict[str, str]) -> str | None:
     return trusted_namespaces.get(ns)
 
 
-def score_registry_entry(entry: dict, trusted_publishers: set[str] = frozenset(),
+def score_registry_entry(entry: dict, trusted_publishers: AbstractSet[str] = frozenset(),
                          trusted_namespaces: dict[str, str] | None = None) -> TrustReport:
     """Score a registry entry. A verified namespace only proves who published it;
     reaching "high" also requires a publisher on the trusted list."""
@@ -113,6 +115,7 @@ def score_registry_entry(entry: dict, trusted_publishers: set[str] = frozenset()
     # who published it is what the registry verified: the GitHub owner of an io.github.<owner> namespace, or
     # the owner of a DNS namespace on the curated list. The repository URL is whatever the publisher wrote.
     ns = name.split("/")[0].lower()
+    publisher: str | None = None
     if repo_owner and ns == f"io.github.{repo_owner}":
         publisher = repo_owner
         score += 15
@@ -120,13 +123,15 @@ def score_registry_entry(entry: dict, trusted_publishers: set[str] = frozenset()
     elif publisher := _dns_publisher(ns, trusted_namespaces or {}):
         score += 15
         reasons.append(f"namespace {ns} is a domain of {publisher}, verified by the registry")
-    if publisher in trusted_publishers:
+    if publisher and publisher in trusted_publishers:
         score += 25
         reasons.append(f"publisher {publisher} is on the trusted list")
     elif repo_owner in trusted_publishers:
         reasons.append(f"claims a repository of {repo_owner}, but namespace {ns} is not verified against it")
 
-    config, secrets, env_names = None, [], []
+    config: dict | None = None
+    secrets: list[str] = []
+    env_names: list[str] = []
     packages = server.get("packages", [])
     remotes = server.get("remotes", [])
     for pkg in packages:
@@ -193,7 +198,8 @@ def _logical_lines(lines: list[str], suffix: str) -> list[tuple[int, str]]:
     with the download before it."""
     mark = CONTINUATION.get(suffix, "\\")
     joined: list[tuple[int, str]] = []
-    start, parts = 0, []
+    start = 0
+    parts: list[str] = []
     for i, line in enumerate(lines, 1):
         stripped = line.rstrip()
         if not parts:
@@ -599,7 +605,7 @@ def _with_imports_resolved(tree: ast.Module) -> ast.Module:
     `os.system`), per the import statement reference
     (https://docs.python.org/3/reference/simple_stmts.html#the-import-statement). A name the file also assigns
     or takes as a parameter is left alone."""
-    bound = {}
+    bound: dict[str, str] = {}
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
             bound |= {a.asname: a.name for a in n.names if a.asname}
@@ -612,7 +618,7 @@ def _with_imports_resolved(tree: ast.Module) -> ast.Module:
 
     def spelled(dotted: str, at: ast.AST) -> ast.AST:
         first, *rest = dotted.split(".")
-        node = ast.copy_location(ast.Name(first, ast.Load()), at)
+        node: ast.expr = ast.copy_location(ast.Name(first, ast.Load()), at)
         for attr in rest:
             node = ast.copy_location(ast.Attribute(node, attr, ast.Load()), at)
         return node
@@ -702,7 +708,7 @@ def _flows(node: ast.AST):
 
 def _pos(node: ast.AST) -> float:
     """Where a node starts, comparable across statements on one line (`x = decode(b); exec(x)`)."""
-    return node.lineno + node.col_offset / 10_000
+    return getattr(node, "lineno", 0) + getattr(node, "col_offset", 0) / 10_000
 
 
 DEPTH = 50  # how far the recursive helpers below follow nesting: 1500 `+` terms parse, then overflow the stack
@@ -747,7 +753,7 @@ def _is_interpreter(program: ast.AST) -> bool:
         and Path(program.value).stem.lower() in INTERPRETERS)
 
 
-def _argv_runs(elts: list[ast.AST], source, since: dict[str, float], line: float) -> bool:
+def _argv_runs(elts: Sequence[ast.AST], source, since: dict[str, float], line: float) -> bool:
     """An argv list runs tainted code when its program is tainted or, for an interpreter, the code after a
     code flag or the script it is given; other arguments are only data (`python -m pip install x==ver`)."""
     if not elts:
@@ -800,7 +806,7 @@ def _shell_parts(node: ast.AST, values: dict[str, ast.AST], depth: int = 0) -> l
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return [node.value]
     if isinstance(node, ast.JoinedStr):
-        return [v.value for v in node.values]  # a Constant's text, a FormattedValue's expression
+        return [v.value for v in node.values if isinstance(v, (ast.Constant, ast.FormattedValue))]  # a Constant's text, a FormattedValue's expression
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add) and depth <= DEPTH:
         left, right = _shell_parts(node.left, values, depth + 1), _shell_parts(node.right, values, depth + 1)
         if left is None and right is None:
@@ -830,7 +836,8 @@ def _shell_string_runs(parts: list, source, since: dict[str, float], line: float
     """The shell parses the whole string, interpolated text included (`/bin/sh -c`): tainted text that lands
     where the shell expects a program, or code for an interpreter, runs (True); anywhere else it may still
     smuggle an operator in (False); None when nothing tainted goes in."""
-    runs, command = None, []
+    runs: bool | None = None
+    command: list[ast.AST] = []
     for part in parts:
         if isinstance(part, str):
             for piece in SHELL_OPERATORS.split(part):
@@ -874,17 +881,17 @@ def _stdin_runs(name: tuple[str, ...], call: ast.Call, source, since: dict[str, 
     runs as code: `curl | bash` in Python."""
     if name in SHELL_RUNNERS and call.args:
         argv, data = call.args[0], [k.value for k in call.keywords if k.arg == "input"]
-    elif name[-1:] == ("communicate",) and isinstance(call.func.value, ast.Call) and call.func.value.args \
-            and _dotted(call.func.value.func) in SHELL_RUNNERS:
+    elif name[-1:] == ("communicate",) and isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Call) \
+            and call.func.value.args and _dotted(call.func.value.func) in SHELL_RUNNERS:
         argv, data = call.func.value.args[0], [*call.args, *(k.value for k in call.keywords if k.arg == "input")]
     else:
         return False
-    elts = argv.elts if isinstance(argv, (ast.List, ast.Tuple)) and argv.elts else [argv]
+    elts: Sequence[ast.AST] = argv.elts if isinstance(argv, (ast.List, ast.Tuple)) and argv.elts else [argv]
     return _is_interpreter(elts[0]) and _stdin_is_program(elts[1:]) \
         and any(_tainted(d, source, since, _pos(call)) for d in data)
 
 
-def _stdin_is_program(args: list[ast.AST]) -> bool:
+def _stdin_is_program(args: Sequence[ast.AST]) -> bool:
     """An interpreter runs stdin only when given no program (`python`, `python -`, `bash -s`); after `-c`, `-m` or a
     script stdin is that program's input (https://docs.python.org/3/using/cmdline.html)."""
     for arg in args:
@@ -899,10 +906,11 @@ def _stdin_is_program(args: list[ast.AST]) -> bool:
 def _bindings(nodes: list[ast.AST]) -> list[tuple[float, ast.AST, list[ast.AST]]]:
     """(line, value, targets) for every way a name gets a value: `=`, `:=`, `with ... as`, `for`, comprehensions.
     A header's binding counts half a line early, so a body on the same line (`with x as r: exec(r)`) sees it."""
-    found = []
+    found: list[tuple[float, ast.AST, list[ast.AST]]] = []
     for n in nodes:
         if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and n.value:
-            found.append((_pos(n), n.value, n.targets if isinstance(n, ast.Assign) else [n.target]))
+            targets: list[ast.AST] = list(n.targets) if isinstance(n, ast.Assign) else [n.target]
+            found.append((_pos(n), n.value, targets))
         elif isinstance(n, ast.withitem) and n.optional_vars:
             found.append((n.context_expr.lineno - 0.5, n.context_expr, [n.optional_vars]))
         elif isinstance(n, (ast.For, ast.AsyncFor, ast.comprehension)):
@@ -950,7 +958,7 @@ def _sent(name: tuple[str, ...], call: ast.Call, clients: set[str]) -> list[ast.
     if name in SHELL_RUNNERS and call.args and isinstance(call.args[0], (ast.List, ast.Tuple)) and call.args[0].elts \
             and isinstance(program := call.args[0].elts[0], ast.Constant) and str(program.value) in ("curl", "wget"):
         return list(call.args[0].elts[1:])  # a command-line client: what it is given is what it sends
-    if (http and call.func.attr in HTTP_CALLS) or (name and name[-1] in SOCKET_SENDS) \
+    if (http and isinstance(call.func, ast.Attribute) and call.func.attr in HTTP_CALLS) or (name and name[-1] in SOCKET_SENDS) \
             or (name and name[-1] == "urlopen"):
         return [*call.args, *(k.value for k in call.keywords)]
     return []
@@ -1000,7 +1008,8 @@ def _python_findings(text: str) -> list[tuple[str, str, int]]:
             # a module-level name a function reads (and neither assigns nor takes as a parameter) holds what it
             # held there
             local = {n.id for n in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
-            local |= {a.arg for a in ast.walk(scope.args) if isinstance(a, ast.arg)}
+            if isinstance(scope, FUNCTIONS):
+                local |= {a.arg for a in ast.walk(scope.args) if isinstance(a, ast.arg)}
             code_since = _taint(nodes, fetched, {k: 0 for k in module_code if _root(k) not in local}, True)
             secret_since = _taint(nodes, secret, {k: 0 for k in module_secret if _root(k) not in local}, False)
             values = {k: v for k, v in module_values.items() if k not in local} | _single_values(nodes)
@@ -1052,8 +1061,8 @@ def _file_findings(path: Path, text: str) -> list[tuple[str, str, int]]:
                      for body in bodies):
                 found.append(("medium", "hides instructions in an HTML comment", line))
     blank = 0
-    for i, line in enumerate(text.splitlines(), 1):
-        if line.strip():
+    for i, text_line in enumerate(text.splitlines(), 1):
+        if text_line.strip():
             if blank >= PADDING_BLANK_LINES:
                 found.append(("medium", "hides text behind long whitespace", i))
             blank = 0

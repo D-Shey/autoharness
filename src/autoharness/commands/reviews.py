@@ -19,6 +19,16 @@ def cmd_evidence(args, project, catalog):
     if args.action == "list":
         out({"evidence": task.info().get("evidence", []), "reviews": task.info().get("reviews", [])})
         return 0
+    if args.action == "verify":
+        target = evidence.latest(task, args.kind or "result")
+        if not target:
+            raise HarnessError("no evidence item to verify")
+        paths: list[Path | str] = [Path(args.file)] if args.file else [Path(target["file"])]
+        res = evidence.verify_state_bound_receipt(
+            target, paths, extra={"kind": target["kind"], "sha256": target["sha256"]}
+        )
+        out({"status": "ok" if res["valid"] else "failed", "verification": res})
+        return 0 if res["valid"] else 1
     if args.kind == "facts" and not any(e["kind"] == "reference" for e in task.info().get("evidence", [])):
         raise HarnessError("facts are taken from a reference, not from memory: add the reference first (`autoharness "
                            "evidence add <file> --kind reference`), then measure, crop or extract from it and add "
@@ -205,7 +215,7 @@ def cmd_review(args, project, catalog):
         if quality.get("lean"):
             extra["quality"]["lean"] = quality["lean"]
     pair = task.info().get("comparisons", {}).get(answer["id"]) if answer else None
-    if pair and (cmp := evidence.compared(pair, answer["closer"])):
+    if answer and pair and (cmp := evidence.compared(pair, answer["closer"])):
         extra["compared"] = cmp
     if args.by == "critic":
         extra["skill_sources"] = sorted(_skill_sources(task))  # what the skills cited when this review came in
@@ -379,7 +389,7 @@ def cmd_check(args, project, catalog):
         raise HarnessError("run the check with --run \"<command>\" (the exit code decides), or record what you "
                            "measured with --result \"<measured>\" --pass yes|no")
     with write_lock(project):
-        item = evidence.record_check(task, args.result, args.passed == "yes", ran and ran["n"], args.deviation)
+        item = evidence.record_check(task, args.result, args.passed == "yes", ran["n"] if ran else None, args.deviation)
     nxt = ("The fix took effect by its own measure: run `autoharness critic`." if args.passed == "yes" else
            "The check failed: the fix has not taken effect. Keep working on it and record the check again when it "
            "passes; if it cannot pass, `autoharness critic` still runs, and the critic sees the failed measurement.")
@@ -391,6 +401,17 @@ def cmd_check(args, project, catalog):
 
 
 def cmd_critic(args, project, catalog):
+    if getattr(args, "challenge", False):
+        task = project.task()
+        critics = [r for r in task.info().get("reviews", []) if r.get("by") == "critic"]
+        if not critics:
+            raise HarnessError("nothing to challenge: no critic review yet")
+        latest_critic = critics[-1]
+        challenge = reviewers.create_peer_challenge(latest_critic.get("diff", ""), project.root)
+        resolution = reviewers.synthesize_peer_resolution(challenge)
+        out({"status": "ok", "challenge": resolution,
+             "report": reviewers.format_peer_challenge_report(resolution)})
+        return 0
     if args.run and args.dispute:
         raise HarnessError("a dispute's ruling is recorded with your `--settled` summary of it: run that critic "
                            "yourself (`autoharness critic --dispute ...` without --run)")

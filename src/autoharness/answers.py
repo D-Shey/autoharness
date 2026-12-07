@@ -112,7 +112,8 @@ def read(task: Task, path: Path, kind: str, subject: str) -> dict:
     if len(words) != 1:
         raise HarnessError(f"the VERDICT line must name exactly one value, not {verdicts[-1].strip()!r}")
     body = text[m.end():]
-    body = body[:VERDICT_LINE.search(body).start()] if VERDICT_LINE.search(body) else body
+    verdict_m = VERDICT_LINE.search(body)
+    body = body[:verdict_m.start()] if verdict_m else body
     found = sorted((m.start(), m.end(), name) for name, rx in
                    (("previous", PREVIOUS), ("coverage", COVERAGE), ("unrequested", UNREQUESTED),
                     ("comparison", COMPARISON), ("runs", RUNS), ("differences", DIFFERENCES),
@@ -132,8 +133,8 @@ def read(task: Task, path: Path, kind: str, subject: str) -> dict:
     elif not diff_body and not parsed_items:
         diff_body = body.strip()
     unrequested = sections.get("unrequested", "")
-    if unrequested and ACCEPT_LINE.search(unrequested):
-        unrequested = unrequested[:ACCEPT_LINE.search(unrequested).start()].strip()
+    if unrequested and (acc_m := ACCEPT_LINE.search(unrequested)):
+        unrequested = unrequested[:acc_m.start()].strip()
     check, reason, closer, lean = CHECK_LINE.findall(text), REASON_LINE.findall(text), CLOSER_LINE.findall(text), LEAN_LINE.findall(text)
     return {"id": nonce, "kind": kind, "text": text, "body": diff_body.strip(), "items": parsed_items,
             "previous": sections.get("previous", ""),

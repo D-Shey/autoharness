@@ -221,6 +221,22 @@ def default_backlog_executor(item: dict[str, Any], project_root: Path) -> tuple[
     return False, "No backlog executor configured; supply task_executor with a real agent or command."
 
 
+def make_agent_executor(agent: str, project_root: Path) -> Callable[[dict[str, Any]], tuple[bool, str]]:
+    """Build a backlog executor backed by a headless CLI agent from reviewers.run_agent_prompt."""
+    from autoharness import reviewers
+
+    def _run(item: dict[str, Any]) -> tuple[bool, str]:
+        prompt = (
+            f"Resolve followup #{item.get('id', '?')}: {item.get('title', '')}\n"
+            f"Details: {item.get('reason') or item.get('note') or ''}"
+        ).strip()
+        res = reviewers.run_agent_prompt(agent, project_root, prompt)
+        msg = res.get("stdout", "").strip() or res.get("stderr", "").strip()
+        return bool(res.get("success")), msg
+
+    return _run
+
+
 def run_drive_loop(
     project_root: Path,
     max_tasks: int = 3,
@@ -228,6 +244,7 @@ def run_drive_loop(
     followup_id: int | None = None,
     test_command: str | None = None,
     task_executor: Callable[[dict[str, Any]], tuple[bool, str]] | None = None,
+    agent: str | None = None,
 ) -> dict[str, Any]:
     """Execute the autonomous self-driving backlog resolution loop."""
     queue = get_drive_queue(project_root)
@@ -277,6 +294,8 @@ def run_drive_loop(
     from autoharness.env import Project
     from autoharness import followups
     proj = Project(project_root)
+    if task_executor is None and agent:
+        task_executor = make_agent_executor(agent, project_root)
 
     processed_count = 0
     completed_items: list[dict[str, Any]] = []
@@ -320,12 +339,12 @@ def run_drive_loop(
         if task_passed and test_command:
             regression_passed, regression_log = run_regression_sentinel(project_root, test_command)
 
-        if task_passed and regression_passed:
+        if task_passed and regression_passed and fid is not None:
             # Task succeeded and passed regression checks
             try:
                 followups.close(
                     proj,
-                    item_id=fid,
+                    item_id=int(fid),
                     note=f"Resolved autonomously by drive session {session_id}",
                     task_id=session_id,
                 )

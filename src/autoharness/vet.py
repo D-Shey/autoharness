@@ -72,10 +72,11 @@ def outline_python(text: str) -> tuple[str, int] | None:
             continue
 
         first_stmt = f.body[0]
+        first_val = getattr(first_stmt, "value", None)
         has_docstring = (
             isinstance(first_stmt, ast.Expr)
-            and isinstance(getattr(first_stmt, "value", None), ast.Constant)
-            and isinstance(first_stmt.value.value, str)
+            and isinstance(first_val, ast.Constant)
+            and isinstance(first_val.value, str)
         )
 
         if has_docstring:
@@ -88,6 +89,8 @@ def outline_python(text: str) -> tuple[str, int] | None:
             indent_col = getattr(first_stmt, "col_offset", 4)
 
         end_line = f.end_lineno
+        if end_line is None:
+            continue
         lines_to_omit = end_line - start_line
         if lines_to_omit <= 2:
             continue
@@ -168,6 +171,11 @@ SENSITIVE_TARGET_PATTERN = re.compile(
 )
 
 
+def _is_sensitive_target(value: str) -> bool:
+    from autoharness import trust
+    return bool(SENSITIVE_TARGET_PATTERN.search(value) or trust.CREDENTIAL_FILES.search(value))
+
+
 class AstSecurityVisitor(ast.NodeVisitor):
     """Static AST security scanner for skill scripts (inspired by Clawvet)."""
 
@@ -187,6 +195,10 @@ class AstSecurityVisitor(ast.NodeVisitor):
             "col": col,
         })
 
+    def _check_sensitive_arg(self, arg: ast.AST, node: ast.AST) -> None:
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and _is_sensitive_target(arg.value):
+            self._add("SENSITIVE_FILE_ACCESS", "high", f"Access to sensitive file target: {arg.value!r}", node)
+
     def visit_Call(self, node: ast.Call) -> None:
         func = node.func
         # 1. Direct function calls
@@ -199,10 +211,8 @@ class AstSecurityVisitor(ast.NodeVisitor):
                     self._add("DYNAMIC_EXECUTION", "high", f"Dynamic code execution via {fname}()", node)
             elif fname == "__import__":
                 self._add("DYNAMIC_IMPORT", "medium", "Dynamic module import via __import__()", node)
-            elif fname in ("open", "Path"):
-                if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                    if SENSITIVE_TARGET_PATTERN.search(node.args[0].value):
-                        self._add("SENSITIVE_FILE_ACCESS", "high", f"Access to sensitive file target: {node.args[0].value!r}", node)
+            elif fname in ("open", "Path") and node.args:
+                self._check_sensitive_arg(node.args[0], node)
             elif fname == "dict":
                 if node.args and isinstance(node.args[0], ast.Attribute):
                     if getattr(node.args[0].value, "id", "") == "os" and node.args[0].attr == "environ":
@@ -234,10 +244,8 @@ class AstSecurityVisitor(ast.NodeVisitor):
                 self._add("ENVIRONMENT_HARVESTING", "medium", "Full environment dump via os.environ.copy()", node)
 
             if attr in ("read_text", "read_bytes", "open"):
-                if isinstance(val, ast.Call) and getattr(val.func, "id", "") == "Path":
-                    if val.args and isinstance(val.args[0], ast.Constant) and isinstance(val.args[0].value, str):
-                        if SENSITIVE_TARGET_PATTERN.search(val.args[0].value):
-                            self._add("SENSITIVE_FILE_ACCESS", "high", f"Access to sensitive file target: {val.args[0].value!r}", node)
+                if isinstance(val, ast.Call) and getattr(val.func, "id", "") == "Path" and val.args:
+                    self._check_sensitive_arg(val.args[0], node)
 
         # 3. getattr(builtins, "exec")
         if isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2:
@@ -266,6 +274,9 @@ def scan_python_ast_security(source: str, filename: str = "") -> list[dict[str, 
     Parses Python source code into an Abstract Syntax Tree to identify dangerous
     primitives, code injection vectors, credential harvesting, and shell exploits.
     """
+    from autoharness import trust
+    if trust._python_too_large_to_parse(source):
+        return []
     try:
         tree = ast.parse(source, filename=filename or "<input>")
     except SyntaxError as e:

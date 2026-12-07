@@ -141,7 +141,7 @@ class SwarmTask:
             intent_paths=list(data.get("intent_paths") or []),
             exclusive_lease=bool(data.get("exclusive_lease", True)),
             lease_id=data.get("lease_id"),
-            receipt=dict(data.get("receipt")) if data.get("receipt") else None,
+            receipt=dict(raw_receipt) if isinstance((raw_receipt := data.get("receipt")), dict) else None,
         )
 
 
@@ -212,43 +212,11 @@ _SWARM_THREAD_LOCK = threading.RLock()
 
 @contextmanager
 def swarm_persistence_lock(project_root: Path):
-    """Serialize plan persistence operations to prevent Windows os.replace permission errors and race conditions."""
-    swarm_dir = get_swarm_dir(project_root)
-    with _SWARM_THREAD_LOCK:
-        lock_file = swarm_dir / ".swarm_persistence.lock"
-        with lock_file.open("a+b") as stream:
-            stream.seek(0, os.SEEK_END)
-            if stream.tell() == 0:
-                stream.write(b"0")
-                stream.flush()
-            deadline = time.monotonic() + 20.0
-            while True:
-                try:
-                    stream.seek(0)
-                    if os.name == "nt":
-                        import msvcrt
-                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("Timed out waiting for swarm persistence lock")
-                    time.sleep(0.01)
-            try:
-                yield
-            finally:
-                stream.seek(0)
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-                        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
+    """Serialize plan persistence operations via the shared project transaction lock."""
+    from autoharness import transactions
+    get_swarm_dir(project_root)
+    with _SWARM_THREAD_LOCK, transactions.locked(project_root):
+        yield
 
 
 class IntentLeaseManager:
@@ -884,10 +852,10 @@ def validate_task_barriers(
         total_checks += 1
         a_type = assertion.get("type") or assertion.get("kind")
         target_rel = assertion.get("target") or assertion.get("file")
-        target = (root / target_rel).resolve() if target_rel else None
+        target_path: Path | None = (root / target_rel).resolve() if target_rel else None
 
         if a_type == "file_exists":
-            if target and target.is_file():
+            if target_path and target_path.is_file():
                 passed_count += 1
             else:
                 violations.append({
@@ -897,7 +865,7 @@ def validate_task_barriers(
                     "message": f"Barrier assertion 'file_exists' failed for '{target_rel}'",
                 })
         elif a_type == "file_non_empty":
-            if target and target.is_file() and target.stat().st_size > 0:
+            if target_path and target_path.is_file() and target_path.stat().st_size > 0:
                 passed_count += 1
             else:
                 violations.append({
@@ -908,7 +876,7 @@ def validate_task_barriers(
                 })
         elif a_type == "file_contains":
             pattern = assertion.get("pattern") or assertion.get("text") or ""
-            if not target or not target.is_file():
+            if not target_path or not target_path.is_file():
                 violations.append({
                     "kind": "assertion_failure",
                     "assertion": "file_contains",
@@ -917,7 +885,7 @@ def validate_task_barriers(
                 })
             else:
                 try:
-                    if target.stat().st_size > 10_000_000:
+                    if target_path.stat().st_size > 10_000_000:
                         violations.append({
                             "kind": "assertion_failure",
                             "assertion": "file_contains",
@@ -925,7 +893,7 @@ def validate_task_barriers(
                             "message": f"File '{target_rel}' exceeds safe read size limit",
                         })
                     else:
-                        content = target.read_text("utf-8", errors="replace")
+                        content = target_path.read_text("utf-8", errors="replace")
                         if pattern in content:
                             passed_count += 1
                         else:
@@ -944,7 +912,7 @@ def validate_task_barriers(
                     })
         elif a_type == "min_lines":
             min_lines = int(assertion.get("count") or assertion.get("lines") or 1)
-            if not target or not target.is_file():
+            if not target_path or not target_path.is_file():
                 violations.append({
                     "kind": "assertion_failure",
                     "assertion": "min_lines",
@@ -953,7 +921,7 @@ def validate_task_barriers(
                 })
             else:
                 try:
-                    content = target.read_text("utf-8", errors="replace")
+                    content = target_path.read_text("utf-8", errors="replace")
                     line_count = len([l for l in content.splitlines() if l.strip()])
                     if line_count >= min_lines:
                         passed_count += 1
@@ -972,7 +940,7 @@ def validate_task_barriers(
                         "message": f"Failed to read '{target_rel}': {e}",
                     })
         elif a_type == "json_valid":
-            if not target or not target.is_file():
+            if not target_path or not target_path.is_file():
                 violations.append({
                     "kind": "assertion_failure",
                     "assertion": "json_valid",
@@ -981,7 +949,7 @@ def validate_task_barriers(
                 })
             else:
                 try:
-                    json.loads(target.read_text("utf-8", errors="replace"))
+                    json.loads(target_path.read_text("utf-8", errors="replace"))
                     passed_count += 1
                 except (json.JSONDecodeError, OSError) as e:
                     violations.append({
@@ -1239,6 +1207,7 @@ def execute_swarm_plan(
     max_parallel: int | None = None,
     worker_fn: Callable[..., dict[str, Any]] | None = None,
     on_update: Callable[[SwarmPlan, SwarmTask], None] | None = None,
+    agent: str | None = None,
 ) -> SwarmPlan:
     """Execute a Swarm DAG plan with parallel worker pool, worktree sandboxing, and hard gates.
     
@@ -1251,7 +1220,19 @@ def execute_swarm_plan(
     """
     validate_dag(plan)
     parallel = max_parallel or plan.max_parallel or 4
-    executor_fn = worker_fn or default_task_executor
+    if worker_fn is not None:
+        executor_fn = worker_fn
+    elif agent:
+        from autoharness import reviewers
+
+        def _agent_worker(task: SwarmTask, proj_root: Path, exec_root: Path) -> dict[str, Any]:
+            if task.command:
+                return default_task_executor(task, proj_root, exec_root)
+            return reviewers.run_agent_prompt(agent, exec_root, task.prompt or "", timeout=int(task.timeout))
+
+        executor_fn = _agent_worker
+    else:
+        executor_fn = default_task_executor
 
     lease_mgr = IntentLeaseManager(project_root)
     worktree_mgr = SwarmWorktreeManager(project_root)
@@ -1389,7 +1370,7 @@ def execute_swarm_plan(
                 break
 
             # Lease checking for candidates
-            dispatched = []
+            dispatched: list[tuple[SwarmTask, IntentLease | None]] = []
             available_slots = max(0, parallel - len(running_tasks))
             for t in candidate_tasks:
                 if len(dispatched) >= available_slots:

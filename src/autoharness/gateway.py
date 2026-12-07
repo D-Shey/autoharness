@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from autoharness import __version__, approvals, egress
 from autoharness.circuit import CircuitBreakerOpenError, CircuitBreakerRegistry, LRUTtlCache
@@ -329,8 +329,8 @@ def load_lazy_skill(project_root: Path, name: str, section: str = "") -> dict[st
     for base in _skill_roots(root):
         if not base.is_dir():
             continue
-        cand = (base / clean / "SKILL.md").resolve()
-        if not (cand.is_relative_to(root) and cand.is_file()):
+        cand: Path | None = (base / clean / "SKILL.md").resolve()
+        if cand is not None and not (cand.is_relative_to(root) and cand.is_file()):
             # Fallback: match by frontmatter name when directory name differs
             cand = None
             for skill_dir in sorted(base.iterdir()):
@@ -423,7 +423,7 @@ class Gateway:
         self.start = start  # where to look for the project until it has one (a gateway in the agent's own config)
         self.client_factory = client_factory
         self.configs: dict[str, dict] = {}
-        self.clients: dict[str, object] = {}
+        self.clients: dict[str, Any] = {}
         self.status: dict[str, dict] = {}
         self.tools: dict[str, list[dict]] = {}
         self.registry_error: str | None = None
@@ -516,9 +516,12 @@ class Gateway:
     def _retry_approved(self) -> bool:
         """Start the servers that waited for `autoharness gateway approve` once the user approved them."""
         with self._lock:
+            proj = self.project
+            if proj is None:
+                return False
             ready = [(name, cfg) for name, cfg in self.configs.items()
                      if self.status.get(name, {}).get("error", "").startswith("not approved")
-                     and approvals.approved(self.project, name, cfg)]
+                     and approvals.approved(proj, name, cfg)]
             for name, _ in ready:
                 self.status[name] = {"status": "starting"}
         for name, cfg in ready:
@@ -542,7 +545,7 @@ class Gateway:
             self.log(f"{name}: blocked: {reach['reason']}")
             self._changed()
             return
-        if not approvals.approved(self.project, name, cfg):
+        if self.project is None or not approvals.approved(self.project, name, cfg):
             # gateway.json may come from a pull: run only what the user approved on this machine
             error = (f"not approved on this machine: check its config in .autoharness/gateway.json, then run "
                      f"`autoharness gateway approve {name}`")
@@ -689,6 +692,8 @@ class Gateway:
 
     def _forward(self, server: str | None, tool: str | None, arguments: dict) -> dict:
         server = self._resolve_server(server)
+        if server is None:
+            return _text("server name is required", True)
         # a server added a moment ago is still starting in the background: the agent's first call waits
         # for it instead of failing, since `add` told the agent it is available now
         deadline = time.monotonic() + STARTUP_WAIT
@@ -850,14 +855,15 @@ class Gateway:
 
     def _call(self, params: dict) -> dict:
         name, args = params.get("name"), params.get("arguments") or {}
+        name_str = str(name) if name is not None else ""
         try:
-            args = self._validate_file_arguments(str(name), args)
+            args = self._validate_file_arguments(name_str, args)
         except (ValueError, OSError, RuntimeError) as exc:
             return _text(str(exc), error=True)
-        handler = self._HANDLERS.get(name)
+        handler = self._HANDLERS.get(name_str)
         if handler is not None:
             return getattr(self, handler)(args)
-        target = self.native_map().get(name)
+        target = self.native_map().get(name_str)
         if target is None:
             return _text(f"unknown tool {name!r}; call harness_tools to see what is available", True)
         return self._forward(target[0], target[1], args)
@@ -1588,7 +1594,10 @@ def serve(start: Path | None = None) -> int:
                 write({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
                 continue
             if msg.get("method") == "tools/call":      # calls can be slow: do not block pings and lists
-                threading.Thread(target=lambda m=msg: write(gw.handle(m)), daemon=True).start()
+                def _dispatch(m: dict = msg) -> None:
+                    if (r := gw.handle(m)) is not None:
+                        write(r)
+                threading.Thread(target=_dispatch, daemon=True).start()
                 continue
             resp = gw.handle(msg)
             if resp is not None:

@@ -39,7 +39,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 
 import tomllib
 
@@ -595,14 +595,15 @@ _DETECT = [("OPENCODE", "opencode"), ("OPENCODE_SESSION_ID", "opencode"),
            ("GIGACODE_CLI", "gigacode"), ("CODEX_SANDBOX", "codex"), ("CODEX_THREAD_ID", "codex"), ("CURSOR_AGENT", "cursor")]
 
 
-def detect(environ: dict | None = None) -> str | None:
-    environ = os.environ if environ is None else environ
-    if (explicit := environ.get("AUTOHARNESS_AGENT")) in AGENTS:
+def detect(environ: Mapping[str, str] | None = None) -> str | None:
+    env: Mapping[str, str] = os.environ if environ is None else environ
+    explicit = env.get("AUTOHARNESS_AGENT")
+    if explicit and explicit in AGENTS:
         return explicit
     for var, agent in _DETECT:
-        if environ.get(var):
+        if env.get(var):
             return agent
-    ai_agent = environ.get("AI_AGENT", "").lower()
+    ai_agent = env.get("AI_AGENT", "").lower()
     return next((name for name in AGENTS if ai_agent.startswith(name)), None)
 
 
@@ -610,21 +611,21 @@ def detect(environ: dict | None = None) -> str | None:
 _SESSION = {"claude": "CLAUDE_CODE_SESSION_ID", "agy": "ANTIGRAVITY_CONVERSATION_ID", "codex": "CODEX_THREAD_ID", "cursor": "CURSOR_CONVERSATION_ID", "agent": "CURSOR_CONVERSATION_ID", "opencode": "OPENCODE_SESSION_ID", "zcode": "ZCODE_SESSION_ID"}
 
 
-def session_id(environ: dict | None = None, agent: str | None = None) -> str:
+def session_id(environ: Mapping[str, str] | None = None, agent: str | None = None) -> str:
     """The agent session running this command, or "" outside one (the user's own terminal). An agent started
     from another agent's shell inherits that one's id as well: the agent named for the command comes first."""
-    environ = os.environ if environ is None else environ
-    agent = agent or detect(environ)
+    env: Mapping[str, str] = os.environ if environ is None else environ
+    agent = agent or detect(env)
     if agent in ("cursor", "agent"):
         for var in ("CURSOR_CONVERSATION_ID", "CURSOR_SESSION_ID"):
-            if environ.get(var):
-                return environ[var]
-    if agent in _SESSION and environ.get(_SESSION[agent]):
-        return environ[_SESSION[agent]]
+            if env.get(var):
+                return env[var]
+    if agent in _SESSION and env.get(_SESSION[agent]):
+        return env[_SESSION[agent]]
     for var in ("CURSOR_CONVERSATION_ID", "CURSOR_SESSION_ID"):
-        if environ.get(var):
-            return environ[var]
-    return next((environ[v] for v in _SESSION.values() if environ.get(v)), "")
+        if env.get(var):
+            return env[var]
+    return next((env[v] for v in _SESSION.values() if env.get(v)), "")
 
 
 def get(name: str | None) -> Agent:

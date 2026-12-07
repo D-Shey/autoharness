@@ -10,7 +10,7 @@ import subprocess
 import threading
 import urllib.error
 import urllib.request
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -131,6 +131,12 @@ class _Client:
             self._next_id += 1
             return self._next_id
 
+    def request(self, method: str, params: dict | None = None) -> dict:
+        raise NotImplementedError
+
+    def notify(self, method: str, params: dict | None = None) -> None:
+        raise NotImplementedError
+
     def _handshake(self) -> None:
         res = self.request("initialize", {"protocolVersion": PROTOCOL_VERSIONS[0], "capabilities": {},
                                           "clientInfo": {"name": "autoharness-gateway", "version": "0.1"}})
@@ -180,6 +186,7 @@ class StdioClient(_Client):
     def _send(self, msg: dict) -> None:
         data = (json.dumps(msg) + "\n").encode("utf-8")
         with self._write_lock:
+            assert self.proc.stdin is not None
             try:
                 self.proc.stdin.write(data)
                 self.proc.stdin.flush()
@@ -187,6 +194,7 @@ class StdioClient(_Client):
                 raise McpError(f"{self.name}: server is not running") from e
 
     def _read(self) -> None:
+        assert self.proc.stdout is not None
         for raw in self.proc.stdout:
             try:
                 msg = json.loads(raw.decode("utf-8"))
@@ -207,7 +215,7 @@ class StdioClient(_Client):
                 threading.Thread(target=self.on_tools_changed, args=(self.name,), daemon=True).start()
         self._eof = True
         for rid in list(self._pending):
-            slot = self._pending.pop(rid, None)
+            slot = self._pending.pop(rid, None)  # type: ignore[arg-type]
             if slot:
                 slot["msg"] = {"error": {"message": "server exited"}}
                 slot["event"].set()
@@ -216,13 +224,14 @@ class StdioClient(_Client):
         if not self.alive():
             raise McpError(f"{self.name}: server is not running")
         rid = self._new_id()
-        slot = {"event": threading.Event(), "msg": None}
+        event = threading.Event()
+        slot: dict[str, Any] = {"event": event, "msg": None}
         self._pending[rid] = slot
         self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
-        if not slot["event"].wait(timeout_s()):
+        if not event.wait(timeout_s()):
             self._pending.pop(rid, None)
             raise McpError(f"{self.name}: {method} timed out after {timeout_s():g} s")
-        return self._raise_for(method, slot["msg"])
+        return self._raise_for(method, slot["msg"] or {})
 
     def notify(self, method: str, params: dict | None = None) -> None:
         self._send({"jsonrpc": "2.0", "method": method, **({"params": params} if params else {})})
@@ -299,9 +308,10 @@ class HttpClient(_Client):
 
     def close(self) -> None:
         self._closed = True
-        if getattr(self, "session", None):
+        session_id = getattr(self, "session", None)
+        if session_id:
             req = urllib.request.Request(self._cfg["url"], method="DELETE",
-                                         headers={"Mcp-Session-Id": self.session, **self._cfg.get("headers", {})})
+                                         headers={"Mcp-Session-Id": str(session_id), **self._cfg.get("headers", {})})
             try:
                 _http_open(req, timeout=5).close()
             except OSError:

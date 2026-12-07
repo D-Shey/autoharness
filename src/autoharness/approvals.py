@@ -59,7 +59,9 @@ def _integrity_key(create: bool) -> bytes | None:
 
 
 def seal(data: bytes) -> str:
-    return hmac.new(_integrity_key(create=True), data, hashlib.sha256).hexdigest()
+    key = _integrity_key(create=True)
+    assert key is not None
+    return hmac.new(key, data, hashlib.sha256).hexdigest()
 
 
 def sealed(data: bytes, signature: str) -> bool | None:

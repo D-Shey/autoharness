@@ -8,9 +8,40 @@ one machine.
 """
 from __future__ import annotations
 
+import re
 import time
 
+from autoharness import text
 from autoharness.env import HarnessError, Project, _read_json, _write_json, ensure_state_dir
+
+TAG_WORDS = {"severity", "major", "minor", "blocker", "fixable", "unfixable", "yes", "none", "critical",
+             "priority", "high", "medium", "low", "still", "issue", "problem"}
+
+LEADING_TAGS = re.compile(r"^(?:\s*(?:\[[^\]]*\]|\([^)]*\)|\*\*|__))+")
+
+
+def _content_stems(item: str) -> set[str]:
+    return text.stems(" ".join(w for w in text.words(item) if w not in TAG_WORDS))
+
+
+def same_issue(a: str, b: str) -> bool:
+    """Half the words of the shorter text are in the other, and more than one word unless it has only one:
+    a two-word name sharing just "hand" with a long point is another problem. Severity labels do not count."""
+    sa, sb = _content_stems(a), _content_stems(b)
+    shared = len(sa & sb)
+    return bool(sa and sb) and shared / min(len(sa), len(sb)) >= 0.5 and (shared >= 2 or min(len(sa), len(sb)) == 1)
+
+
+def headline(item: str) -> str:
+    """The name of a listed problem, without the tags a critic puts in front (`[severity: major, ...]`) and the
+    details it adds after a colon, comma or bracket."""
+    return re.split(r"[:,(\[;]|\s[-–—]\s", LEADING_TAGS.sub("", item), maxsplit=1)[0].strip(" *_")
+
+
+def same_problem(a: str, b: str) -> bool:
+    """Two listed items name the same problem: critics describe it in new words each round, so the
+    details differ while the headline stays."""
+    return same_issue(headline(a), headline(b)) or same_issue(LEADING_TAGS.sub("", a), LEADING_TAGS.sub("", b))
 
 SHOWN = 12  # rulings a critic prompt carries, newest first; `ruling list` shows them all
 BY = ("user", "critic")
@@ -31,7 +62,6 @@ def _save(project: Project, items: list[dict]) -> None:
 
 def add(project: Project, point: str, by: str, task_id: str | None, reason: str = "") -> dict:
     """Record a ruling; the same point ruled again replaces the older ruling."""
-    from autoharness.evidence import same_problem  # lazy: evidence imports runs, which imports env
     point, reason = " ".join(point.split()), " ".join(reason.split())
     if not point:
         raise HarnessError("a ruling needs the point it settles")

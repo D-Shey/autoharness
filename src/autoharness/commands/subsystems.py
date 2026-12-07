@@ -248,6 +248,29 @@ def cmd_swarm(args, project, catalog) -> int:
         out({"status": "ok", "total_plans": len(plans), "plans": plans})
         return 0
 
+    if action == "contracts":
+        c_file = args.file or args.plan_id
+        if not c_file:
+            out({"status": "error", "error": "Contracts JSON file required (`--file <path>`)"})
+            return 1
+        c_path = Path(c_file)
+        if not c_path.is_file():
+            c_path = project.root / c_file
+        if not c_path.is_file():
+            out({"status": "error", "error": f"Contracts file not found: {c_file}"})
+            return 1
+        try:
+            loaded = json.loads(c_path.read_text("utf-8"))
+            contracts = loaded.get("contracts", loaded) if isinstance(loaded, dict) else loaded
+            if not isinstance(contracts, list):
+                raise ValueError("Contracts payload must be a JSON array or object with 'contracts' list")
+        except Exception as e:
+            out({"status": "error", "error": f"Failed to parse contracts file: {e}"})
+            return 1
+        res = swarm.validate_boundary_contracts(contracts, project.root)
+        out(res)
+        return 0 if res.get("status") == "passed" else 1
+
     if action == "status":
         plan_id = args.plan_id
         if not plan_id:
@@ -275,7 +298,8 @@ def cmd_swarm(args, project, catalog) -> int:
         try:
             plan = swarm.load_swarm_plan(plan_id, project.root)
             parallel = args.parallel or plan.max_parallel or 4
-            executed = swarm.execute_swarm_plan(plan, project.root, max_parallel=parallel)
+            runner = getattr(args, "runner", None)
+            executed = swarm.execute_swarm_plan(plan, project.root, max_parallel=parallel, agent=runner)
             out({
                 "status": "ok",
                 "plan_id": executed.id,
@@ -385,12 +409,14 @@ def cmd_drive(args, project, catalog) -> int:
         dry_run = getattr(args, "dry_run", False)
         followup_id = getattr(args, "followup", None)
         test_cmd = getattr(args, "test_cmd", None)
+        runner = getattr(args, "runner", None)
         res = drive.run_drive_loop(
             project.root,
             max_tasks=max_tasks,
             dry_run=dry_run,
             followup_id=followup_id,
             test_command=test_cmd,
+            agent=runner,
         )
         out(res)
         return 0 if res.get("status") != "error" else 1
@@ -567,7 +593,7 @@ def cmd_sentinel(args, project, catalog) -> int:
         if raw_json:
             out({"status": "ok", "snapshot": snap})
         else:
-            print(f"Captured snapshot {snap.get('id')} ({snap.get('label')}) at tree state {snap.get('tree_state')[:12]}")
+            print(f"Captured snapshot {snap.get('id')} ({snap.get('label')}) at tree state {str(snap.get('tree_state') or '')[:12]}")
         return 0
 
     if action == "rollback":
@@ -712,8 +738,13 @@ def cmd_stencil(args, project, catalog) -> int:
             threshold=float(threshold),
             max_points=int(max_points),
             output=out_path,
-            task=task,
         )
+        if task and res.get("status") == "ok" and res.get("file"):
+            try:
+                evidence.add(task, Path(res["file"]), "stencil", note=f"Auto-scanned stencil from {src.name}")
+            except (OSError, ValueError, RuntimeError) as e:
+                if hasattr(task, "log"):
+                    task.log(f"stencil evidence registration skipped: {e}")
         out(res)
         return 0 if res.get("status") == "ok" else 1
 
@@ -746,6 +777,33 @@ def cmd_stencil(args, project, catalog) -> int:
         res = stencil.check_stencil(s_path, t_path, project_root=proj_root)
         out(res)
         return 0 if res.get("conforms") else 1
+
+    elif action == "perception":
+        src_str = getattr(args, "source", "") or ""
+        if not src_str:
+            out({"status": "error", "error": "Target HTML file required for stencil perception"})
+            return 1
+        src_path = Path(src_str)
+        if not src_path.is_absolute() and project:
+            src_path = project.root / src_path
+        if not src_path.is_file():
+            out({"status": "error", "error": f"HTML file not found: {src_str}"})
+            return 1
+        ref_str = getattr(args, "target", "") or ""
+        if ref_str:
+            ref_path = Path(ref_str)
+            if not ref_path.is_absolute() and project:
+                ref_path = project.root / ref_path
+            if not ref_path.is_file():
+                out({"status": "error", "error": f"Reference HTML file not found: {ref_str}"})
+                return 1
+            ref_perc = stencil.extract_dom_perception(ref_path)
+            res = stencil.verify_runtime_perception(src_path, ref_perc)
+            out({"status": "ok" if res.get("passed") else "failed", "perception": res})
+            return 0 if res.get("passed") else 1
+        perc = stencil.extract_dom_perception(src_path)
+        out({"status": "ok", "perception": perc, "report": stencil.format_perception_report(perc)})
+        return 0
 
     elif action == "add":
         if not task:

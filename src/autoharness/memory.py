@@ -309,7 +309,8 @@ def reconcile_memory_drift(
                     reasons.append(f"Review source task directory '.autoharness/tasks/{task_dir_name}' does not exist")
                     primary_source_missing = True
                 # Historical review documents record past critiques; do not parse content for code drift
-                ref_paths, ref_symbols = set(), set()
+                ref_paths: set[str] = set()
+                ref_symbols: set[str] = set()
             else:
                 # 2. Extract code and file references for rulings, lessons, and followups
                 ref_paths, ref_symbols = extract_code_references(d["content"], d["metadata"])

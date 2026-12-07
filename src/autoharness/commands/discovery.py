@@ -90,7 +90,7 @@ RECIPE_QUERIES = 4
 
 def discovery_queries(catalog: Catalog, task_text: str) -> list[str]:
     """Search terms for a task: each matched capability's curated queries, then the words that matched it."""
-    queries = []
+    queries: list[str] = []
     caps = catalog.classify(task_text)[:3]
     for cap, _ in caps:
         queries += cap.search[:1] or [cap.name.replace("-", " ")]
@@ -173,7 +173,7 @@ def run_searches(catalog: Catalog, jobs: list[tuple[str, str]]) -> list[dict]:
             for r, (k, q) in zip(results, jobs)]
 
 
-def discover(catalog: Catalog, task_text: str, recipe_queries: list[tuple[str, dict]] = ()) -> list[dict]:
+def discover(catalog: Catalog, task_text: str, recipe_queries: list[tuple[str, dict]] | tuple[()] = ()) -> list[dict]:
     """Search skills.sh and the MCP registry for the task, in parallel. Never raises.
 
     `recipe_queries` are (recipe name, {"kind", "query"}) pairs from matching recipes, re-run so that
@@ -185,7 +185,7 @@ def discover(catalog: Catalog, task_text: str, recipe_queries: list[tuple[str, d
     # so it gets at most two single-word queries
     mcp_queries = list(dict.fromkeys(q.split()[0] for q in queries))[:2]
     jobs = [("skill", q) for q in queries] + [("mcp", q) for q in mcp_queries]
-    origin = {}
+    origin: dict[tuple[str, str], str] = {}
     for name, q in recipe_queries:
         job = (q["kind"], q["query"])
         if job not in jobs and len(origin) < RECIPE_QUERIES:
@@ -303,10 +303,11 @@ def cmd_recipe(args, project, catalog):
         nxt = "Add each entry with `autoharness add mcp <name>` / `autoharness add skill <spec>`; trust checks still apply."
         if r.get("queries"):
             pinned = set(r["mcp"]) | set(r["skills"])
-            fresh = [d | {"results": [x for x in d["results"] if x["name"] not in pinned
+            raw_fresh: list[dict] = ([{"skipped": "AUTOHARNESS_OFFLINE is set"}] if os.environ.get("AUTOHARNESS_OFFLINE")
+                                     else run_searches(catalog, [(q["kind"], q["query"]) for q in r["queries"]]))
+            fresh = [d | {"results": [x for x in d["results"] if isinstance(x, dict) and x["name"] not in pinned
                                       and local_mcp_name(x["name"]) not in pinned]} if "results" in d else d
-                     for d in ([{"skipped": "AUTOHARNESS_OFFLINE is set"}] if os.environ.get("AUTOHARNESS_OFFLINE")
-                               else run_searches(catalog, [(q["kind"], q["query"]) for q in r["queries"]]))]
+                     for d in raw_fresh]
             r = r | {"fresh": fresh}
             nxt += " `fresh` holds what the recipe's queries find now besides its entries: prefer one that beats a pinned entry."
         out(r | {"next": nxt})

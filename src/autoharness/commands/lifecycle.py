@@ -411,14 +411,16 @@ def cmd_verify(args, project, catalog):
             warnings.append(f"hollow check: {item.get('hollow_reason')}")
         hollow_hint = (f" Warning: run #{item['n']} is a hollow check ({item.get('hollow_reason')}); rigorous assertions are required before self-review."
                        if item.get("hollow_check") else "")
-        res_data = {"status": "passed" if item["passed"] else "failed", "run": item,
-                    "next": (f"The check {changed}: teardown shows this; tell the user why the check changed. "
-                             if changed and item["passed"] else "")
-                            + comp_hint + hollow_hint
-                            + (" Recorded as checked on the current code. An edit to the code makes this run stale: run it "
-                               "again after your last change." if item["passed"] else
-                               f"The check failed (exit {item['exit']}); the whole output is in {item['log']}. Fix the "
-                               "cause and run it again.")}
+        res_data: dict[str, object] = {
+            "status": "passed" if item["passed"] else "failed",
+            "run": item,
+            "next": (f"The check {changed}: teardown shows this; tell the user why the check changed. "
+                     if changed and item["passed"] else "")
+                    + comp_hint + hollow_hint
+                    + (" Recorded as checked on the current code. An edit to the code makes this run stale: run it "
+                       "again after your last change." if item["passed"] else
+                       f"The check failed (exit {item['exit']}); the whole output is in {item['log']}. Fix the "
+                       "cause and run it again.")}
         if warnings:
             res_data["warnings"] = warnings
         out(res_data)

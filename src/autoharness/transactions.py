@@ -23,7 +23,7 @@ _local = threading.local()
 
 
 def _directory(root: Path) -> Path:
-    from autoharness.recipes import home
+    from autoharness.state_primitives import home
     key = hashlib.sha256(os.path.normcase(str(root.resolve())).encode()).hexdigest()
     return home() / 'transactions' / key
 
@@ -48,7 +48,7 @@ def locked(root: Path):
     with _guard:
         lock = _locks.setdefault(key, threading.RLock())
     with lock:
-        held = getattr(_local, 'held', set())
+        held: set[str] = getattr(_local, 'held', set())
         if key in held:
             yield
             return
@@ -67,7 +67,7 @@ def locked(root: Path):
                         msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
                     else:
                         import fcntl
-                        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[attr-defined]
                     break
                 except OSError:
                     if time.monotonic() >= deadline:
@@ -82,7 +82,7 @@ def locked(root: Path):
                 if os.name == 'nt':
                     msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
                 else:
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
 
 
 def _target(root: Path, rel: str) -> Path:

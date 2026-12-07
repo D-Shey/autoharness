@@ -42,8 +42,9 @@ def _load(path: Path) -> dict:
 def _check(key: str, value: str, where: str) -> str:
     if key not in SETTINGS:
         raise HarnessError(f"unknown setting {key!r}; known: {', '.join(SETTINGS)}")
-    if SETTINGS[key] is not None and value not in SETTINGS[key]:
-        raise HarnessError(f"{where}: {key} must be one of {', '.join(SETTINGS[key])}, not {value!r}")
+    allowed = SETTINGS[key]
+    if allowed is not None and value not in allowed:
+        raise HarnessError(f"{where}: {key} must be one of {', '.join(allowed)}, not {value!r}")
     return value
 
 

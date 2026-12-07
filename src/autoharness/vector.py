@@ -168,7 +168,7 @@ def search_vectors(
             JOIN vector_embeddings v ON d.id = v.doc_id
             WHERE d.kind = ?
         """
-        params = (kind,)
+        params: tuple[str, ...] = (kind,)
     else:
         sql = """
             SELECT d.id, d.kind, d.source, d.title, d.content, d.metadata, d.updated_at, v.vector

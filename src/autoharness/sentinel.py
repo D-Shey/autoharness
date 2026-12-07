@@ -20,7 +20,7 @@ import threading
 import uuid
 from typing import Any
 
-from autoharness import codemap, evidence, transactions
+from autoharness import codemap, state_primitives, transactions
 from autoharness.env import HarnessError
 
 SENTINEL_STATE_FILE = "sentinel.json"
@@ -122,7 +122,7 @@ def compute_tree_state(project_root: Path, base_sha: str = "") -> str:
         _, head = _run_git(["rev-parse", "HEAD"], project_root)
         base_sha = head or "HEAD"
     try:
-        return evidence.tree_state(project_root, base_sha)
+        return state_primitives.tree_state(project_root, base_sha)
     except (HarnessError, OSError, subprocess.SubprocessError):
         resolved = project_root.resolve()
         h = hashlib.sha256()

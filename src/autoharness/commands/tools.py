@@ -41,8 +41,8 @@ def cmd_add(args, project, catalog):
         report, source = cli_ref("resolve_mcp", resolve_mcp)(catalog, args.name)
         if not report["config"]:
             raise HarnessError(f"{args.name} has no installable configuration")
-        vetted = vet.verdict(task, "mcp", args.name)
-        if vetted and vetted["sha256"] != vet.mcp_digest(report["config"]):
+        mcp_vetted = vet.verdict(task, "mcp", args.name)
+        if mcp_vetted and mcp_vetted["sha256"] != vet.mcp_digest(report["config"]):
             out({"status": "vet_required", "what": f"mcp {args.name}",
                  "next": f"Its configuration changed since it was vetted: run `autoharness vet mcp {args.name}` again."})
             return 1

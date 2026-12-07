@@ -20,6 +20,7 @@ kept.json, so it never touches servers or skills the user set up by hand.
 """
 
 from __future__ import annotations
+from typing import Any
 
 import hashlib
 import json
@@ -286,7 +287,8 @@ class Project:
         for kind, listed in names.items():   # all refusals first: nothing half done
             for name in listed:
                 self._check_kept(kind, name)
-        removed, waiting = {"mcp": [], "skills": []}, []
+        removed: dict[str, list[str]] = {"mcp": [], "skills": []}
+        waiting: list[str] = []
         for kind, listed in names.items():
             for name in listed:
                 if "approval_required" in self.remove_kept(kind, name, approved):
@@ -756,21 +758,23 @@ class Task:
     def teardown(self, policy: str = "keep") -> dict:
         """End the task. `keep` leaves its harness installed at project level, `remove` uninstalls it."""
         from autoharness import library
-        nothing = {"mcp": [], "skills": []}
+        nothing: dict[str, list[str]] = {"mcp": [], "skills": []}
         unsaved = [s for s, e in self.skills_lock().items() if e.get("source") == "generated"
                    and not library.exists(s) and existing_skill_dir(self.skills_dir, s)]
         backups = {}
         if policy == "keep":
-            result = {"removed": nothing, "kept": self._keep_all()}
+            result: dict[str, Any] = {"removed": nothing, "kept": self._keep_all()}
         elif policy == "remove":
             self._require_here()
             for skill in self.skills_lock():   # all refusals first: nothing half torn down
                 existing_skill_dir(self.skills_dir, skill)
             for skill in unsaved:
-                backups[skill] = skill_dir(self.dir / "generated-skills", skill)
-                shutil.copytree(existing_skill_dir(self.skills_dir, skill), backups[skill], dirs_exist_ok=True,
-                                ignore=shutil.ignore_patterns(*RUNTIME_JUNK))
-                self.log(f"skill `{skill}` was never saved to the library; copied to {backups[skill]}")
+                src_dir = existing_skill_dir(self.skills_dir, skill)
+                if src_dir is not None:
+                    backups[skill] = skill_dir(self.dir / "generated-skills", skill)
+                    shutil.copytree(src_dir, backups[skill], dirs_exist_ok=True,
+                                    ignore=shutil.ignore_patterns(*RUNTIME_JUNK))
+                    self.log(f"skill `{skill}` was never saved to the library; copied to {backups[skill]}")
             removed = {"mcp": list(self.mcp_lock()), "skills": list(self.skills_lock())}
             for name in removed["mcp"]:
                 self.remove_mcp(name, reason="teardown")

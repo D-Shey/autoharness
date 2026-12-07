@@ -11,6 +11,7 @@ import sys
 import time
 import tomllib
 from pathlib import Path
+from typing import Any
 
 from autoharness import agents, evidence, lessons, library, recipes, reviewers, text
 from autoharness.agent_tools import _agent_mcp_servers, _agent_skills, _skills_not_installed
@@ -201,21 +202,21 @@ def _plain_commands(command: str, bash: bool) -> list[list[str]] | None:
             elif ch in SMART_SINGLE:
                 return None   # ends the string in PowerShell, not in Bash
             else:
-                word += ch
+                word = (word or "") + ch
         elif quote == '"':
             if ch == '"':
                 quote = None
             elif ch in SMART_DOUBLE:
                 return None   # ends the string in PowerShell, not in Bash
             elif ch == "\\" and bash and i + 1 < n:
-                word += command[i + 1]   # Bash escapes the next character, `\"` and `\$(` included
+                word = (word or "") + command[i + 1]   # Bash escapes the next character, `\"` and `\$(` included
                 i += 1
             elif ch == "\\" and command[i + 1:i + 2] in ('"', "\\"):
                 return None   # PowerShell does not escape the quote, so Bash reading would differ
             elif ch == "`" or command.startswith("$(", i):
                 return None   # runs a command in Bash; a backtick escapes in PowerShell
             else:
-                word += ch
+                word = (word or "") + ch
         elif ch in "'\"":
             if command[i - 1:i] in ("$", "@"):
                 return None   # $'...' and @"..." quote by other rules
@@ -820,8 +821,9 @@ def _track_hook_tokens(
     raw_task = task_info.get("tokens_used")
     if isinstance(raw_task, int) and not isinstance(raw_task, bool) and raw_task >= 0:
         candidates.append(raw_task)
-    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-    for raw in (usage.get("total_tokens"), data.get("tokens_used")):
+    usage = data.get("usage")
+    usage_dict = usage if isinstance(usage, dict) else {}
+    for raw in (usage_dict.get("total_tokens"), data.get("tokens_used")):
         if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
             candidates.append(raw)
     tpath = data.get("transcriptPath") or data.get("transcript_path")
@@ -855,9 +857,10 @@ def _normalize_hook_event(data: dict, project):
     agy = bool("conversationId" in data or "toolCall" in data or "invocationNum" in data
                or "terminationReason" in data or "executionNum" in data)
     if agy:
-        data = _agy_event(data)
-        if data is None:
+        agy_data = _agy_event(data)
+        if agy_data is None:
             return None
+        data = agy_data
         if data["cwd"]:   # agy runs hooks in the folder of hooks.json, not the project
             project = Project(Path(data["cwd"]).resolve(), project.agent_name)
     event = data.get("hook_event_name") or data.get("event") or "UserPromptSubmit"
@@ -894,7 +897,7 @@ def _hook_user_prompt(data, project, catalog, sid, state, active, saved_state, f
         return 0
     if catalog is None:
         catalog = Catalog.load()
-    ctx = hook_context(catalog, data.get("prompt", ""), sid)
+    ctx = hook_context(catalog, data.get("prompt", ""), sid) or ""
     if not ctx:
         return 0
     if sid:
@@ -927,8 +930,8 @@ def _hook_pre_tool(data, project, sid, state, active, saved_state, task_info, fo
                   "--reason \"<what blocks you>\"`; or stop and ask the user.")
         return _deny(reason)
     # the key is never for tools, even in a call that looks like reading autoharness's own files
-    if (reason := _writes_records(tool, tool_input, project.root)) == KEY_DENIED:
-        return _deny(reason)
+    if (key_reason := _writes_records(tool, tool_input, project.root)) == KEY_DENIED:
+        return _deny(key_reason)
     if _is_autoharness_call(tool, tool_input):
         if foreign and state != "waived" and _autoharness_subcommand(tool, tool_input) in ("init", "teardown"):
             reason = handoff(Task(project, active), sid)
@@ -954,8 +957,8 @@ def _hook_pre_tool(data, project, sid, state, active, saved_state, task_info, fo
                       "needs no harness, stop and ask the user; `autoharness waive` takes their words.")
             return _deny(reason)
         return 0  # the skill and its CLI always pass; only a recorded brief opens the gate
-    if reason := _writes_records(tool, tool_input, project.root):
-        return _deny(reason)
+    if write_reason := _writes_records(tool, tool_input, project.root):
+        return _deny(write_reason)
     if (state == "done" and active and not foreign and GATED_TOOLS.match(tool)
             and (brief_bounds := (task_info.get("brief") or {}).get("bounds"))):
         from autoharness import consequence
@@ -971,7 +974,7 @@ def _hook_pre_tool(data, project, sid, state, active, saved_state, task_info, fo
             else tool
         )
         tokens_used = _track_hook_tokens(data, sid, active, saved_state, task_info, tool_input=tool_input)
-        checks = bound_targets or [None]
+        checks: list[str | None] = list(bound_targets) if bound_targets else [None]
         for b_target in checks:
             bres = consequence.check_autonomy_bounds(
                 project.root,
@@ -1013,8 +1016,8 @@ def _hook_pre_tool(data, project, sid, state, active, saved_state, task_info, fo
                       "with it, not around it: " + "; ".join(missing) + ". Reading files stays open.")
             return _deny(reason)
     if (state == "done" and active and not foreign and EDIT_TOOLS.match(tool)
-            and (reason := _unchecked_edits(sid, active, task_info))):
-        return _deny(reason)
+            and (edit_reason := _unchecked_edits(sid, active, task_info))):
+        return _deny(edit_reason)
     if state == "pending" and GATED_TOOLS.match(tool):
         if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
             paths = [Path(v) for v in _path_values(tool_input)]
@@ -1268,7 +1271,7 @@ def hook_command() -> str:
 
 
 def _hook_handler(matcher: str | None = None) -> dict:
-    entry = {"hooks": [{"type": "command", "command": hook_command(), "timeout": 10}]}
+    entry: dict[str, Any] = {"hooks": [{"type": "command", "command": hook_command(), "timeout": 10}]}
     if matcher:
         entry = {"matcher": matcher, **entry}
     return entry
@@ -1433,9 +1436,9 @@ def install_zcode_hook(settings: Path, remove: bool = False) -> str:
                 and any(ours(h) for h in e["hooks"])]
         stale = any(h.get("command") != hook_command() for e in mine for h in e.get("hooks", []) if ours(h))
         if remove or stale:
-            for e in mine:
-                e["hooks"] = [h for h in e["hooks"] if not ours(h)]
-            target[event] = entries = [e for e in entries if isinstance(e, dict) and e.get("hooks")]
+            for item in mine:
+                item["hooks"] = [h for h in item["hooks"] if not ours(h)]
+            target[event] = entries = [item for item in entries if isinstance(item, dict) and item.get("hooks")]
             changed = changed or bool(mine)
             mine = []
         if not remove and not mine:

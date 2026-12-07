@@ -101,6 +101,62 @@ def run(agent: str, root: Path, prompt_file: Path, answer_file: Path, timeout: f
     return stdout
 
 
+def run_agent_prompt(agent: str, root: Path, prompt: str, timeout: int = 300) -> dict[str, Any]:
+    """Run an agent CLI headlessly on a task prompt for drive/swarm execution."""
+    import time
+    start = time.monotonic()
+    exe = resolve_executable(agent)
+    if not exe:
+        return {
+            "returncode": 1,
+            "stdout": "",
+            "stderr": f"`{agent}` is not on PATH",
+            "duration": round(time.monotonic() - start, 3),
+            "success": False,
+            "cwd": str(root),
+        }
+    if agent == "claude":
+        argv: list[str] = [exe, "-p", "--no-session-persistence"]
+        stdin_bytes: bytes | None = prompt.encode("utf-8")
+    elif agent == "codex":
+        argv = [exe, "exec", "--full-auto", "--skip-git-repo-check", "-C", str(root), "-"]
+        stdin_bytes = prompt.encode("utf-8")
+    elif agent in ("agy", "cursor", "cursor-agent", "agent", "kimi"):
+        argv = [exe, "-p", prompt]
+        stdin_bytes = None
+    else:
+        return {
+            "returncode": 1,
+            "stdout": "",
+            "stderr": f"Unsupported agent runner: {agent}",
+            "duration": round(time.monotonic() - start, 3),
+            "success": False,
+            "cwd": str(root),
+        }
+    env = {k: v for k, v in os.environ.items() if k not in INHERITED}
+    try:
+        proc = subprocess.run(argv, cwd=root, input=stdin_bytes, capture_output=True, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {
+            "returncode": -1,
+            "stdout": "",
+            "stderr": f"{agent} timed out after {timeout}s",
+            "duration": round(time.monotonic() - start, 3),
+            "success": False,
+            "cwd": str(root),
+        }
+    stdout = proc.stdout.decode("utf-8", "replace")
+    stderr = proc.stderr.decode("utf-8", "replace")
+    return {
+        "returncode": proc.returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "duration": round(time.monotonic() - start, 3),
+        "success": proc.returncode == 0,
+        "cwd": str(root),
+    }
+
+
 # --- Peer Review Challenge & Cross-Validation (Perplexity Multiagent Model) ----
 
 FINDING_PATTERN = re.compile(

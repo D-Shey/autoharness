@@ -425,7 +425,7 @@ def parse_autonomy_bounds(bounds: dict[str, Any] | str | None) -> dict[str, Any]
             if isinstance(mt, bool) or not isinstance(mt, int) or mt <= 0:
                 raise ValueError(f"invalid max_tokens value {mt!r}: expected positive integer")
         return parsed
-    parsed: dict[str, Any] = {}
+    parsed_str: dict[str, Any] = {}
     for part in re.split(r"[;\n]+", str(bounds)):
         part = part.strip()
         if not part:
@@ -442,12 +442,12 @@ def parse_autonomy_bounds(bounds: dict[str, Any] | str | None) -> dict[str, Any]
             items = [x.strip().replace("\\", "/") for x in val.split(",") if x.strip()]
             if not items:
                 raise ValueError("allowed_paths cannot be empty")
-            parsed["allowed_paths"] = items
+            parsed_str["allowed_paths"] = items
         elif key in ("escalate_on", "escalate"):
             items = [x.strip().lower() for x in val.split(",") if x.strip()]
             if not items:
                 raise ValueError("escalate_on cannot be empty")
-            parsed["escalate_on"] = items
+            parsed_str["escalate_on"] = items
         elif key == "max_tokens":
             try:
                 mt = int(val)
@@ -455,12 +455,12 @@ def parse_autonomy_bounds(bounds: dict[str, Any] | str | None) -> dict[str, Any]
                 raise ValueError(f"invalid max_tokens value {val!r}: expected positive integer") from exc
             if mt <= 0:
                 raise ValueError(f"invalid max_tokens value {val!r}: expected positive integer")
-            parsed["max_tokens"] = mt
+            parsed_str["max_tokens"] = mt
         else:
             if not val:
                 raise ValueError(f"empty value for autonomy bound {key!r}")
-            parsed[key] = val
-    return parsed
+            parsed_str[key] = val
+    return parsed_str
 
 
 def check_autonomy_bounds(

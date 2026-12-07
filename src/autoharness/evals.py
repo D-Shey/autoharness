@@ -8,6 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 from statistics import mean
+from typing import Any
 
 from autoharness.env import HarnessError, Project, ensure_state_dir
 from autoharness import telemetry
@@ -60,9 +61,12 @@ def record(project: Project, case: str, variant: str, passed: str, seconds: floa
     return entry | ({"cli_calls": cli["cli_calls"]} if cli else {"cli_calls": None})
 
 
-def _average(entries: list[dict], key: str) -> float | None:
-    values = [entry.get(key) for entry in entries]
-    return round(mean(values), 6) if values and all(value is not None for value in values) else None
+def _average(entries: list[dict[str, Any]], key: str) -> float | None:
+    raw = [entry.get(key) for entry in entries]
+    if not raw or any(v is None for v in raw):
+        return None
+    nums: list[float] = [float(v) for v in raw if v is not None]
+    return round(mean(nums), 6)
 
 
 def _difference(harness: float | None, baseline: float | None) -> float | None:
@@ -167,7 +171,7 @@ def compare(project: Project) -> dict:
         if not sides["baseline"] or not sides["harness"]:
             unpaired.append(name)
             continue
-        detail = {"case": name}
+        detail: dict[str, Any] = {"case": name}
         for variant in ("baseline", "harness"):
             runs = sides[variant]
             detail[variant] = {"runs": len(runs), "pass_rate": round(mean(int(r["passed"]) for r in runs), 6),
@@ -177,7 +181,7 @@ def compare(project: Project) -> dict:
     if not details:
         return {"status": "ok", "paired_cases": 0, "unpaired_cases": unpaired,
                 "baseline": None, "harness": None, "delta": None, "compute_roi": None, "cases": []}
-    totals = {}
+    totals: dict[str, dict[str, Any]] = {}
     for variant in ("baseline", "harness"):
         totals[variant] = {key: _average([d[variant] for d in details], key)
                            for key in ("pass_rate", "seconds", "tokens", "cost", "tool_calls")}

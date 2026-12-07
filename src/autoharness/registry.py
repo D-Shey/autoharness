@@ -80,6 +80,8 @@ def _raw_url(source, path: str) -> str | None:
             m = re.match(r"(.+)", source["repo"])
         else:
             return None
+    if not m:
+        return None
     ref = source.get("sha") or source.get("ref") or "HEAD"
     sub = source.get("path", "").strip("/")
     return f"https://raw.githubusercontent.com/{m.group(1)}/{ref}/{sub + '/' if sub else ''}{path}"

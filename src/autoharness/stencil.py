@@ -558,7 +558,8 @@ def scan_stencil(
 
     proj = project_root
     if not proj and task:
-        proj = getattr(task, "project", None).root if getattr(task, "project", None) else task.dir.parent.parent.parent
+        task_proj = getattr(task, "project", None)
+        proj = task_proj.root if task_proj is not None else task.dir.parent.parent.parent
     if not proj:
         for parent in source.resolve().parents:
             if (parent / ".autoharness").exists():
@@ -608,14 +609,6 @@ def scan_stencil(
         "blueprint": content,
     }
     target_file.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-
-    if task:
-        try:
-            from autoharness import evidence
-            evidence.add(task, target_file, "stencil", note=f"Auto-scanned stencil from {source.name}")
-        except (OSError, ValueError, RuntimeError) as e:
-            if hasattr(task, "log"):
-                task.log(f"stencil evidence registration skipped: {e}")
 
     return {
         "status": "ok",

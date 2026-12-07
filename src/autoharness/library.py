@@ -321,7 +321,8 @@ def save(src: Path, meta: dict) -> Path:
 
 
 def list_skills() -> tuple[list[dict], list[str]]:
-    entries, warnings = [], []
+    entries: list[dict] = []
+    warnings: list[str] = []
     if not root().exists():
         return entries, warnings
     for path in sorted(root().glob("*.meta.json")):

@@ -196,7 +196,7 @@ def _audit_task_history(project_root: Path) -> dict[str, Any]:
             "tasks": [],
         }
 
-    summary = {
+    summary: dict[str, Any] = {
         "total_tasks": 0,
         "completed_tasks": 0,
         "missing_brief_tasks": 0,

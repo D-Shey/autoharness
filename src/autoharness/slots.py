@@ -43,7 +43,7 @@ def inspect_harness_slots(
     agent_name = agent_info.get("name") if isinstance(agent_info, dict) else agent_info
     if not agent_name:
         agent_name = agents.detect()
-    adapter = agents.AGENTS.get(agent_name)
+    adapter = agents.AGENTS.get(str(agent_name)) if agent_name else None
     skills_dir = adapter.skills_path(root) if adapter else root / ".agents" / "skills"
     installed = sorted(p.parent.name for p in skills_dir.glob("*/SKILL.md"))
     settings = {}

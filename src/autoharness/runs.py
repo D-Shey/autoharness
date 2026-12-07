@@ -25,7 +25,7 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
-from autoharness import evidence, transactions
+from autoharness import state_primitives, transactions
 from autoharness.env import HarnessError, Task
 
 DEFAULT_TIMEOUT = 600
@@ -231,11 +231,11 @@ def fingerprint(root: Path) -> dict | None:
     hashes the project directory files."""
     try:
         try:
-            head = evidence._git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}").decode().strip()
+            head = state_primitives._git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}").decode().strip()
         except HarnessError:
-            evidence._git(root, "rev-parse", "--git-dir")   # a repository, just no commit yet
+            state_primitives._git(root, "rev-parse", "--git-dir")   # a repository, just no commit yet
             head = EMPTY_TREE
-        return {"base_sha": head, "tree_state": evidence.tree_state(root, head)}
+        return {"base_sha": head, "tree_state": state_primitives.tree_state(root, head)}
     except (HarnessError, OSError):
         try:
             return {"base_sha": "no-git", "tree_state": _dir_tree_state(root)}
@@ -255,7 +255,7 @@ def is_fresh(item: dict, root: Path) -> bool | None:
         except OSError:
             return None
     try:
-        return evidence.tree_state(root, seen["base_sha"]) == seen["tree_state"]
+        return state_primitives.tree_state(root, seen["base_sha"]) == seen["tree_state"]
     except (HarnessError, OSError):
         return None
 
@@ -517,7 +517,7 @@ def _attach_kill_on_close_job(proc: subprocess.Popen[bytes], memory_limit: int |
             ):
                 k32.CloseHandle(job)
                 return None
-        if not k32.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc._handle))):
+        if not k32.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc._handle))):  # type: ignore[attr-defined]
             k32.CloseHandle(job)
             return None
         return int(job)
@@ -559,7 +559,7 @@ def _kill_process_tree(proc: subprocess.Popen[bytes], job_handle: int | None = N
     else:
         if proc.poll() is None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(proc.pid, signal.SIGKILL)  # type: ignore[attr-defined]
             except (ProcessLookupError, PermissionError, OSError):
                 pass
     if proc.poll() is None:
@@ -756,7 +756,7 @@ def brief_items(brief: dict) -> list[dict]:
 def _numbered(line: str, expected: int) -> tuple[list[str], int]:
     """A line split at its numbered items: only at the next number in turn (1, 2, 3, ... across lines), so
     `retry up to 3. Then` stays whole. Text before the first number (an introduction) is an item of its own."""
-    cuts = []
+    cuts: list[tuple[int, int]] = []
     for m in ITEM_START.finditer(line):
         before, prefix, number, mark = m.groups()
         if int(number) == expected and (prefix or mark or m.start() == 0 or before.strip() in (";", ":") or (expected > 1 and cuts)):
@@ -792,7 +792,8 @@ def problems(task: Task) -> list[str]:
 def changed_after_failing(items: list) -> dict[int, str]:
     """Passing runs whose check is not the one that failed before for the same brief item: the check may have
     been changed until it passed instead of the code. Run number -> what changed."""
-    found, failed = {}, {}
+    found: dict[int, str] = {}
+    failed: dict[str, list[str]] = {}
     for r in items:
         purpose = r.get("for")
         if not purpose:
@@ -842,8 +843,8 @@ def summary(task: Task) -> dict:
                  for r in info.get("reviews", []) if r["by"] == "self"]
     covered = next((r for r in reversed(info.get("reviews", [])) if r.get("coverage")), None)
     coverage = dict(covered["coverage"]) if covered else {}
-    judged = next((e for e in info.get("evidence", []) if covered and e["n"] == covered["result"]), None)
-    if judged and "tree_state" in judged and is_fresh({"fingerprint": judged}, root) is False:
+    judged_ev = next((e for e in info.get("evidence", []) if covered and e["n"] == covered["result"]), None)
+    if judged_ev and "tree_state" in judged_ev and is_fresh({"fingerprint": judged_ev}, root) is False:
         # the critic judged a diff the code has moved on from: its verdicts are as stale as an old run
         coverage = {k: f"{v} (stale)" for k, v in coverage.items()}
     items = []
