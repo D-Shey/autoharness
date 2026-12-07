@@ -38,6 +38,7 @@ def _git_template(tmp_path_factory):
     run("init", "-q")
     run("config", "user.email", "t@example.com")
     run("config", "user.name", "t")
+    run("config", "maintenance.auto", "false")
     (tpl / "a.py").write_text("x = 1\n", "utf-8")
     run("add", "a.py")
     run("commit", "-qm", "init")
@@ -47,7 +48,7 @@ def _git_template(tmp_path_factory):
 @pytest.fixture
 def project(tmp_path, _git_template):
     root = tmp_path / "project"
-    shutil.copytree(_git_template, root)
+    shutil.copytree(_git_template, root, ignore=shutil.ignore_patterns("*.lock"))
     git = lambda *a: subprocess.run(["git", *a], cwd=root, check=True, capture_output=True)  # noqa: E731
     p = Project(root, "claude")
     p.git = git

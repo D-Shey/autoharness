@@ -3251,6 +3251,7 @@ def _get_git_template() -> Path:
         run("init", "-q")
         run("config", "user.email", "t@example.com")
         run("config", "user.name", "t")
+        run("config", "maintenance.auto", "false")
         (tpl / "a.py").write_text("x = 1\n", "utf-8")
         run("add", "a.py")
         run("commit", "-qm", "init")
@@ -3260,7 +3261,7 @@ def _get_git_template() -> Path:
 
 def git_repo(root):
     import subprocess
-    shutil.copytree(_get_git_template(), root, dirs_exist_ok=True)
+    shutil.copytree(_get_git_template(), root, dirs_exist_ok=True, ignore=shutil.ignore_patterns("*.lock"))
     return lambda *a: subprocess.run(["git", *a], cwd=root, check=True, capture_output=True)  # noqa: E731
 
 
