@@ -64,10 +64,10 @@ def locked(root: Path):
                     stream.seek(0)
                     if os.name == 'nt':
                         import msvcrt
-                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                        getattr(msvcrt, 'locking')(stream.fileno(), getattr(msvcrt, 'LK_NBLCK'), 1)
                     else:
                         import fcntl
-                        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[attr-defined]
+                        getattr(fcntl, 'flock')(stream.fileno(), getattr(fcntl, 'LOCK_EX') | getattr(fcntl, 'LOCK_NB'))
                     break
                 except OSError:
                     if time.monotonic() >= deadline:
@@ -80,9 +80,11 @@ def locked(root: Path):
                 _local.held = held
                 stream.seek(0)
                 if os.name == 'nt':
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                    import msvcrt
+                    getattr(msvcrt, 'locking')(stream.fileno(), getattr(msvcrt, 'LK_UNLCK'), 1)
                 else:
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
+                    import fcntl
+                    getattr(fcntl, 'flock')(stream.fileno(), getattr(fcntl, 'LOCK_UN'))
 
 
 def _target(root: Path, rel: str) -> Path:

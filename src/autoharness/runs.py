@@ -442,7 +442,7 @@ class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
 def _win32_kernel32():
     if os.name != "nt":
         return None
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
     k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
     k32.CreateJobObjectW.restype = wintypes.HANDLE
     k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
@@ -517,7 +517,7 @@ def _attach_kill_on_close_job(proc: subprocess.Popen[bytes], memory_limit: int |
             ):
                 k32.CloseHandle(job)
                 return None
-        if not k32.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc._handle))):  # type: ignore[attr-defined]
+        if not k32.AssignProcessToJobObject(job, wintypes.HANDLE(int(getattr(proc, "_handle")))):
             k32.CloseHandle(job)
             return None
         return int(job)
@@ -559,7 +559,7 @@ def _kill_process_tree(proc: subprocess.Popen[bytes], job_handle: int | None = N
     else:
         if proc.poll() is None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)  # type: ignore[attr-defined]
+                getattr(os, "killpg")(proc.pid, getattr(signal, "SIGKILL"))
             except (ProcessLookupError, PermissionError, OSError):
                 pass
     if proc.poll() is None:
@@ -615,7 +615,7 @@ def _run_shell_command(command: str, cwd: Path, timeout: float,
     }
     suspended = False
     if os.name == "nt":
-        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED
+        popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) | _CREATE_SUSPENDED
         suspended = True
         if memory_limit is None:
             memory_limit = RUN_JOB_MEMORY
