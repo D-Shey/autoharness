@@ -42,22 +42,25 @@ def _check_domains(text: str, planned: list[str], candidates: str, searches: lis
         if not m:
             raise HarnessError(f"cannot read the area `{entry}`. " + usage)
         how, name, query = m["how"].lower(), m["name"], m["query"].strip().lower()
-        if query not in run:
+        bare_name = name[6:] if (how == "skill" and name.lower().startswith("local:")) else name
+        already_available = (
+            (how == "skill" and (library.exists(bare_name) or bare_name in kept or bare_name in have))
+            or (how == "mcp" and (name.lower() in builtin_lower or name.lower() in have_mcp_lower or local_mcp_name(name).lower() in have_mcp_lower))
+        )
+        if query not in run and not already_available:
             raise HarnessError(f"area `{m['area'].strip()}`: no search `{query}` was run in this task. Run "
                                f"`autoharness search skill \"{query}\"` (or `mcp`), read what it finds, then record "
                                "the brief again. " + ("Searches run: " + "; ".join(sorted(run)) if run else ""))
         if how == "create" and name not in planned:
             raise HarnessError(f"area `{m['area'].strip()}` creates `{name}`: name it in --gaps too "
                                f"(`create {name}: <capability>`)")
-        bare_name = name[6:] if (how == "skill" and name.lower().startswith("local:")) else name
         found = [
             r
             for s in searches
             if s["query"].strip().lower() == query
             for r in s.get("results", [])
         ]
-        real = (how == "skill" and (library.exists(bare_name) or bare_name in kept or bare_name in have)) or (
-            how == "mcp" and (name.lower() in builtin_lower or name.lower() in have_mcp_lower or local_mcp_name(name).lower() in have_mcp_lower)) or any(
+        real = already_available or any(
             r.lower() in (name.lower(), bare_name.lower()) or re.search(rf"[@/]{re.escape(bare_name.lower())}$", r.lower()) for r in found)
         if how in ("skill", "mcp") and not real:
             raise HarnessError(f"area `{m['area'].strip()}`: `{name}` is not among what the search `{query}` found"
