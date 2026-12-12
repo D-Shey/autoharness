@@ -80,8 +80,8 @@ autoharness init "<the user's task, verbatim>" --mode light|full|reviewed|auto
   below applies.
 - `reviewed`: the full cycle plus a mandatory independent critic before the end.
 
-`init` searches [skills.sh](https://skills.sh) and the [official MCP
-registry](https://registry.modelcontextprotocol.io) for the task right away. It shows similar saved
+`init` searches [skills.sh](https://skills.sh), [nvidia/skills](https://github.com/NVIDIA/skills), the [official MCP
+registry](https://registry.modelcontextprotocol.io), and [docker/mcp-registry](https://github.com/docker/mcp-registry) for the task right away. It shows similar saved
 setups (`recipes`), candidates earlier tasks rejected (with the reason), and open follow-ups. A
 running task can be raised without starting over: `autoharness mode full`.
 
@@ -352,6 +352,7 @@ The following commands expose configuration inventory, experimental candidate sc
 - **Automatic Evidence Guard**: `autoharness evidence diff` blocks recording evidence if stubs are detected.
   ```bash
   autoharness codemap <path> --check-shims
+  autoharness codemap <path> --check-integrity   # Auto QA test hygiene (sleep, unreasoned skips, hardcoded env URLs/secrets)
   ```
 
 ### 3. Symbol Call Graph & Blast Radius Impact Analysis
@@ -472,6 +473,12 @@ The following commands expose configuration inventory, experimental candidate sc
 - **Stagnation Detector, Early Pivot & Tabu Memory**: `compute_failure_signature` and `detect_run_stagnation` flag repeated identical failures; `zero_gain_early_pivot` triggers `needs_approach` on critic round `>= 2` without coverage gain and persists deduplicated `tabu_approaches`.
 - **Incremental Briefs & Tier-0 AST Gates**: `brief --patch` updates existing briefs or recovers failed drafts; `verify_brief_code_consistency` blocks imports of `skip`-marked packages; `analyze_maintainability` and `check_component_composition` guard function size, nesting depth, and cross-component Python `ImportFrom` contracts.
 - **Harness-Tax Scorecard & `autoharness salvage`**: `status` and `teardown` report `harness_tax` (wall-clock, CLI calls/errors, memoized runs, est. prompt tokens); `cmd_init` isolates `.autoharness/tasks/<id>/scratch/`, and `autoharness salvage [--force]` safely recovers interrupted tasks and extracts hindsight lessons.
+
+### 21. Auto QA Gates, UI Anti-Slop & Docs Integrity (Unreleased)
+- **UI Anti-Slop Audit (`detect_ui_slop`)**: `stencil.py` and `evidence.py` automatically scan `.html`/`.htm`/`.css`/`.tsx`/`.jsx`/`.vue`/`.svelte` artifacts (bounded to 512 KB) in both `evidence.add` and `evidence.critic_prompt`.
+- **Browser E2E & Anti-Cheat Verify Gates**: `verify guide browser` enforces zero `console`/`pageerror`, zero HTTP `>= 500`, post-action DOM assertions, and resilient `get_by_role`/`get_by_test_id` locators; `runs.py` rejects bare `mock.called`/`call_count` (including comparisons like `assert m.called is True`), empty `assert_called()`, and `time.sleep()` inside verify checks.
+- **Auto QA RepoIntegrity & Docs Integrity**: `autoharness codemap <path> --check-integrity` scans multi-language test files (Python, Java/Kotlin, JS/TS) for flaky sleeps, unreasoned skips, and hardcoded environment URLs/secrets; `autoharness ontology check --docs` validates relative `.md` links, zero-orphan `README.md` indexes, and YAML frontmatter.
+- **2026 Trusted Registries**: Discovery and trust vetting include `nvidia/skills` and `docker/mcp-registry` alongside component coverage enforcement.
 
 ## Security in short
 

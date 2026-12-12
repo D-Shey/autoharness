@@ -250,3 +250,42 @@ def search_docker_mcp(query: str, limit: int = 10, fetch: Fetcher = http_get_jso
         }
         for _, name in ranked[:limit]
     ]
+
+
+def get_docker_mcp_manifest(name: str, fetch_text=None) -> dict | None:
+    """Fetch and parse `servers/<name>/server.yaml` from docker/mcp-registry using stdlib regex."""
+    url = f"https://raw.githubusercontent.com/docker/mcp-registry/main/servers/{urllib.parse.quote(name)}/server.yaml"
+    try:
+        if fetch_text is not None:
+            raw = fetch_text(url)
+        else:
+            req = urllib.request.Request(url, headers={"User-Agent": "autoharness/1.3"})
+            with urllib.request.urlopen(req, timeout=6.0) as resp:
+                raw = resp.read(32_768).decode("utf-8", errors="replace")
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    img_m = re.search(r"^image\s*:\s*['\"]?([^\s'\"#]+)", raw, re.MULTILINE)
+    url_m = re.search(r"^url\s*:\s*['\"]?(https?://[^\s'\"#]+)", raw, re.MULTILINE)
+    desc_m = re.search(r"^description\s*:\s*['\"]?([^\n|>]+)", raw, re.MULTILINE)
+    desc = desc_m.group(1).strip().strip("'\"") if desc_m else f"Docker MCP Catalog server: {name}"
+    if img_m:
+        return {
+            "server": {
+                "name": f"com.docker/{name}",
+                "description": desc,
+                "repository": {"url": "https://github.com/docker/mcp-registry", "source": "github"},
+                "packages": [{"registryType": "oci", "identifier": img_m.group(1)}],
+            }
+        }
+    if url_m:
+        return {
+            "server": {
+                "name": f"com.docker/{name}",
+                "description": desc,
+                "repository": {"url": "https://github.com/docker/mcp-registry", "source": "github"},
+                "remotes": [{"type": "streamable-http", "url": url_m.group(1)}],
+            }
+        }
+    return None

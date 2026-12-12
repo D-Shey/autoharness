@@ -5,7 +5,7 @@
       "description": "Drive a real browser: navigate, click, fill forms, screenshots, E2E flows.",
       "keywords": ["browser", "playwright", "e2e", "website", "web app", "ui test", "screenshot", "click", "form"],
       "mcp": ["playwright"],
-      "skills": ["microsoft/playwright-cli@playwright-cli", "anthropics/skills@webapp-testing"],
+      "skills": ["microsoft/playwright-cli@playwright-cli", "anthropics/skills@webapp-testing", "vercel-labs/agent-browser@agent-browser"],
       "search": ["browser automation", "playwright"],
       "interactive": true
     },
@@ -156,6 +156,10 @@
     "fetch": {
       "config": {"command": "uvx", "args": ["mcp-server-fetch==2026.8.18"]},
       "permissions": {"network": "any", "filesystem": "none", "shell": false, "secrets": []}
+    },
+    "aikido": {
+      "config": {"command": "npx", "args": ["-y", "@aikidosec/mcp@1.0.35"]},
+      "permissions": {"network": "any", "filesystem": "read-only", "shell": false, "secrets": []}
     }
   },
   "trusted_mcp_publishers": ["microsoft", "github", "modelcontextprotocol", "anthropics", "upstash", "cloudflare", "stripe", "supabase", "vercel", "googleapis", "aws", "awslabs", "chromedevtools", "getsentry", "neondatabase", "grafana", "xerj-org", "xerj", "docker", "nvidia", "clerk", "sonarqube", "neo4j", "linear", "notion", "atlassian", "endorlabs"],

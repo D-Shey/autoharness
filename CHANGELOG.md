@@ -6,6 +6,17 @@ All notable changes to AutoHarness are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Auto QA Core Hardening & UI Anti-Slop (#52, #53, #55)**:
+  - `stencil.detect_ui_slop` (`stencil.py`, `evidence.py`): stdlib-only UI Anti-Slop audit for `.html`/`.htm`/`.css`/`.tsx`/`.jsx`/`.vue`/`.svelte` with 512 KB bounded reads (`_scan_ui_slop_file`), explicit `OSError` reporting, and surfacing in both `evidence.add` (`ui_slop` / `ui_slop_error`) and `evidence.critic_prompt`.
+  - `verification.GUIDES["browser"]` (`verification.py`): stricter browser E2E QA gates requiring 0 `console` errors/`pageerror`, 0 HTTP `>= 500` responses, post-action state assertions, and resilient `get_by_role`/`get_by_test_id` locators.
+  - `runs.py` (`_is_shallow_expression`, `_evaluate_ast_substance`): detects bare `mock.called`/`call_count` (including constant comparisons such as `assert m.called is True`), zero-arg `assert_called()`/`assert_called_once()`, and `time.sleep()`/`sleep()` inside verify commands.
+- **Ontology & RepoIntegrity Checks (#56, #57)**:
+  - `ontology.validate_docs_integrity` (`ontology.py`, `cli.py`): `autoharness ontology check --docs` validates relative `.md` links outside code blocks, zero-orphan `README.md` subdirectory indexes, and YAML frontmatter.
+  - `codemap.detect_repo_integrity` (`codemap.py`, `cli.py`): `autoharness codemap --check-integrity` scans test sources (`.py`, `.java`, `.kt`, `.ts`, `.tsx`, `.js`, `.jsx`) for raw `time.sleep`/`Thread.sleep`/`waitForTimeout`, unreasoned `@pytest.mark.skip`/`@Disabled`/`test.skip`, hardcoded non-local env URLs, and potential hardcoded secrets.
+- **2026 Trusted Registries & Component Coverage (#43–#51)**:
+  - Added `nvidia/skills` and `docker/mcp-registry` to discovery/trust pipelines (`registry.py`, `trust.py`, `commands/discovery.py`) along with `evals.py` and `evidence.check_component_coverage` hardening.
+
 ## [1.3.0] - 2026-12-12
 
 Major release focused on verification speed, token economy, stagnation prevention, and crash-safe task recovery (F1–F7, Q1):

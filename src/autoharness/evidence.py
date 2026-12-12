@@ -307,6 +307,25 @@ def version_of(e: dict) -> str:
     return e.get("media") or Path(e.get("source") or e["file"]).suffix.lower() or "file"
 
 
+_MAX_UI_SLOP_BYTES = 512 * 1024
+
+
+def _scan_ui_slop_file(src: Path) -> tuple[dict | None, str | None]:
+    """Safely read up to _MAX_UI_SLOP_BYTES of a UI file and run stencil.detect_ui_slop."""
+    from autoharness import stencil
+
+    if src.suffix.lower() not in stencil.UI_SLOP_SUFFIXES:
+        return None, None
+    try:
+        size_bytes = src.stat().st_size
+        if size_bytes > _MAX_UI_SLOP_BYTES:
+            return None, f"skipped UI anti-slop scan: {src.name} exceeds {_MAX_UI_SLOP_BYTES} bytes"
+        text = src.read_text("utf-8", errors="replace")
+    except OSError as exc:
+        return None, f"UI anti-slop read error on {src.name}: {exc}"
+    return stencil.detect_ui_slop(text, str(src)), None
+
+
 def add(task: Task, path: Path, kind: str, note: str = "", extra: dict | None = None,
         closeup: bool = False, catalog=None) -> dict:
     if kind not in KINDS:
@@ -353,6 +372,14 @@ def add(task: Task, path: Path, kind: str, note: str = "", extra: dict | None = 
         if dest.suffix.lower() in (".svg", ".png"):
             from autoharness import verification
             item["visual_check"] = verification.verify_visual_artifact(dest)
+        slop, slop_err = _scan_ui_slop_file(dest)
+        if slop is not None:
+            item["ui_slop"] = slop
+            if slop.get("issues"):
+                task.log(f"UI anti-slop findings in #{item['n']} ({dest.name}): {len(slop['issues'])} issue(s)")
+        elif slop_err:
+            item["ui_slop_error"] = slop_err
+            task.log(slop_err)
         latest_stencil = next((e for e in reversed(items) if e.get("kind") == "stencil"), None)
         if latest_stencil and latest_stencil.get("file"):
             from autoharness import stencil as _stencil
@@ -1063,7 +1090,7 @@ def _skim_block(r: dict) -> str:
 def quality_prompt(task: Task) -> dict:
     """A self-contained prompt for the second reviewer of a pair: the quality of how the work is done, not
     whether it does what was asked (the critic judges that)."""
-    from autoharness import runs  # lazy: runs imports this module
+    from autoharness import runs, stencil  # lazy: runs imports this module
     info = task.info()
     results = round_results(task)
     if not results:
@@ -1307,6 +1334,29 @@ def check_component_composition(task: Task) -> dict[str, Any]:
     return {"checked": True, "components_count": len(py_paths), "mismatches": mismatches}
 
 
+def check_component_coverage(task: Task) -> dict[str, Any]:
+    """Check planned C1..Cn components against recorded component evidence and passed verify runs."""
+    from autoharness import runs
+    info = task.info()
+    planned = [b["id"] for b in runs.brief_items(info.get("brief", {})) if re.fullmatch(r"C\d+", b["id"])]
+    if not planned:
+        return {"planned": [], "missing_evidence": [], "unverified": []}
+    comp_fors = {
+        str(e.get("for", "")).strip()
+        for e in info.get("evidence", [])
+        if e.get("kind") == "component" and e.get("for")
+    }
+    verified_fors: set[str] = set()
+    for r in info.get("runs", []):
+        if r.get("passed") and r.get("for"):
+            verified_fors.update(p.strip() for p in str(r["for"]).split(",") if p.strip())
+    return {
+        "planned": planned,
+        "missing_evidence": [cid for cid in planned if cid not in comp_fors],
+        "unverified": [cid for cid in planned if cid not in verified_fors],
+    }
+
+
 def verify_brief_code_consistency(task: Task) -> list[str]:
     """Tier-0 AST gate: detect when changed Python files import a package explicitly marked `skip` in brief."""
     info = task.info()
@@ -1357,7 +1407,7 @@ def verify_brief_code_consistency(task: Task) -> list[str]:
 
 def critic_prompt(catalog, task: Task, dispute: str = "") -> dict:
     """A self-contained prompt for a fresh reviewer that has not seen the author's reasoning."""
-    from autoharness import runs  # lazy: runs imports this module
+    from autoharness import runs, stencil  # lazy: runs imports this module
     info = task.info()
     result = latest(task, "result")
     if not result:
@@ -1416,16 +1466,41 @@ def critic_prompt(catalog, task: Task, dispute: str = "") -> dict:
         + ("Automated stencil conformance check FAILED on:\n" + "\n".join(stencil_failures) + "\n" if stencil_failures else ""))
     components, comp_omitted = latest_by_slot(info.get("evidence", []), "component")
     comp_check = check_component_composition(task)
+    comp_cov = check_component_coverage(task)
+    comp_gap_note = ""
+    if comp_cov["missing_evidence"] or comp_cov["unverified"]:
+        gap_parts = []
+        if comp_cov["missing_evidence"]:
+            gap_parts.append(f"missing component evidence for {', '.join(comp_cov['missing_evidence'])}")
+        if comp_cov["unverified"]:
+            gap_parts.append(f"not yet verified in passed runs: {', '.join(comp_cov['unverified'])}")
+        comp_gap_note = "\nPlan-vs-Code component gaps: " + "; ".join(gap_parts)
     comp_mismatch_note = (
         "\nComponent composition contract MISMATCHES:\n"
         + "\n".join(f"- {m}" for m in comp_check["mismatches"])
         if comp_check.get("mismatches") else ""
     )
-    components_text = "" if not components else (
+    ui_slop_notes: list[str] = []
+    for ev in [*results, *components]:
+        src = Path(str(ev.get("source") or ev.get("file") or ""))
+        if src.is_file():
+            slop, slop_err = _scan_ui_slop_file(src)
+            if slop is not None:
+                for iss in slop.get("issues", []):
+                    ui_slop_notes.append(f"- {src.name} [{iss['rule']}]: {iss['message']}")
+            elif slop_err:
+                ui_slop_notes.append(f"- {src.name} [UI_READ_ERROR]: {slop_err}")
+    ui_slop_text = (
+        "\nUI Anti-Slop audit (unslop):\n" + "\n".join(ui_slop_notes[:12])
+        if ui_slop_notes else ""
+    )
+    components_text = "" if not (components or comp_gap_note or ui_slop_text) else (
         "Components built and verified in isolation before assembly (latest version per slot):\n"
-        + listing(components)
+        + (listing(components) if components else "(none recorded yet)")
         + (f"\n({comp_omitted} superseded component draft(s) omitted)" if comp_omitted else "")
-        + comp_mismatch_note + "\n")
+        + comp_gap_note
+        + comp_mismatch_note
+        + ui_slop_text + "\n")
     first_round = bool(refs and not any(r["by"] == "critic" for r in info.get("reviews", [])))
     if first_round:
         facts_text += ("This is the first critic round: judge the layout, proportions and main structure against "

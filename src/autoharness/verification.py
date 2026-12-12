@@ -6,13 +6,14 @@ from autoharness.env import HarnessError
 
 GUIDES = {
     "browser": {
-        "brief_verify": "Open the affected page in a browser, exercise the user path, inspect console and network errors, save a screenshot and result log.",
+        "brief_verify": "Open the affected page in a browser, exercise the user path with stable locators, assert 0 console/page errors and 0 HTTP >=500 responses, save a screenshot and result log.",
         "steps": [
-            "Start the app using its documented development command and open the affected route.",
-            "Run the user interaction in a browser or Playwright; assert the visible result and relevant navigation.",
-            "Check browser console and failed network requests; capture a screenshot at the final state.",
+            "Start the app using its documented development command, open the affected route, and attach console (`error`), `pageerror`, and network (`status >= 500`) listeners.",
+            "Use resilient locators (`get_by_role`, `get_by_test_id`; avoid brittle XPath/CSS index selectors or fixed sleeps) to exercise the user path.",
+            "Assert the visible DOM/state transition and relevant navigation after the interaction.",
+            "Assert 0 uncaught console/page errors and 0 HTTP >= 500 responses; capture a screenshot at the final state.",
         ],
-        "evidence": "Screenshot plus browser or Playwright output with the route and assertion result.",
+        "evidence": "Screenshot plus browser or Playwright output with the route, assertion result, and zero console/5xx error confirmation.",
     },
     "api": {
         "brief_verify": "Send a real request to the affected API route, assert status and response fields, test one failure case, save request/response evidence.",

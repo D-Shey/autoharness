@@ -90,6 +90,30 @@ def _dns_publisher(ns: str, trusted_namespaces: dict[str, str]) -> str | None:
     return trusted_namespaces.get(ns)
 
 
+def _audit_mcp_command_risks(config: dict | None) -> tuple[int, list[str], bool]:
+    """Audit MCP command/args for mutable @latest tags and permissive flags (mcp-security-audit)."""
+    if not isinstance(config, dict):
+        return 0, [], False
+    args = [str(a) for a in config.get("args", [])]
+    cmd = str(config.get("command", ""))
+    penalty, reasons, force_approval = 0, [], False
+    if cmd in ("npx", "uvx") and any("@latest" in a for a in args):
+        penalty -= 10
+        reasons.append("uses mutable @latest package reference (not pinned)")
+        force_approval = True
+    elif cmd == "docker" and any(a.endswith(":latest") for a in args):
+        penalty -= 10
+        reasons.append("uses mutable :latest container tag (not pinned)")
+        force_approval = True
+    risky_flags = ("--allow-write", "--dangerously-skip-permissions", "--no-sandbox", "0.0.0.0")
+    found_flags = [a for a in args if any(f in a for f in risky_flags)]
+    if found_flags:
+        penalty -= 10
+        reasons.append(f"passes permissive flag(s): {', '.join(found_flags)}")
+        force_approval = True
+    return penalty, reasons, force_approval
+
+
 def score_registry_entry(entry: dict, trusted_publishers: AbstractSet[str] = frozenset(),
                          trusted_namespaces: dict[str, str] | None = None) -> TrustReport:
     """Score a registry entry. A verified namespace only proves who published it;
@@ -141,6 +165,8 @@ def score_registry_entry(entry: dict, trusted_publishers: AbstractSet[str] = fro
             if pkg.get("registryType") == "oci":
                 reasons.append("runs a container image")
                 score -= 5
+            elif pkg.get("version") in (None, "", "latest"):
+                reasons.append(f"{pkg.get('registryType')} package, unpinned version")
             else:
                 score += 10
                 reasons.append(f"{pkg.get('registryType')} package, pinned version {pkg.get('version')}")
@@ -160,10 +186,14 @@ def score_registry_entry(entry: dict, trusted_publishers: AbstractSet[str] = fro
     if others := [n for n in env_names if n not in secrets]:
         reasons.append(f"reads from your environment (not marked secret, but may be): {', '.join(others)}")
 
+    cmd_penalty, cmd_reasons, cmd_approval = _audit_mcp_command_risks(config)
+    score += cmd_penalty
+    reasons.extend(cmd_reasons)
+
     score = max(0, min(100, score))
     level = _level(score)
     perms = {"network": "any", "filesystem": "unknown", "shell": "unknown", "secrets": secrets, "env": env_names}
-    requires_approval = bool(env_names) or level != "high" or bool(remotes and config and "url" in config)
+    requires_approval = bool(env_names) or level != "high" or bool(remotes and config and "url" in config) or cmd_approval
     return TrustReport(name, score, level, reasons, requires_approval, config, perms)
 
 
@@ -1236,8 +1266,12 @@ def score_marketplace(name: str, plugin: dict, servers: dict[str, dict]) -> Trus
         reasons.append(f"reads from your environment: {', '.join(env_names)}")
     if plugin.get("homepage"):
         reasons.append(f"homepage: {plugin['homepage']}")
+    cmd_penalty, cmd_reasons, cmd_approval = _audit_mcp_command_risks(config)
+    final_score = max(0, min(100, 90 + cmd_penalty))
+    reasons.extend(cmd_reasons)
     perms = {"network": "any", "filesystem": "unknown", "shell": "unknown", "secrets": env_names, "env": env_names}
-    return TrustReport(name, 90, "high", reasons, bool(env_names) or remote, config, perms)
+    return TrustReport(name, final_score, _level(final_score), reasons,
+                       bool(env_names) or remote or cmd_approval, config, perms)
 
 
 def detect_composite_risk(skill_texts: list[str], mcp_permissions: list[dict]) -> list[str]:

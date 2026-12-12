@@ -69,6 +69,8 @@ def _is_shallow_expression(node: ast.expr) -> bool:
         return True  # assert x (just truthy)
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
         return True  # assert not x
+    if isinstance(node, ast.Attribute) and node.attr in ("called", "call_count"):
+        return True  # assert mock.called without verifying arguments or return value
     if isinstance(node, ast.Call):
         func = node.func
         if isinstance(func, ast.Attribute) and func.attr in ("exists", "is_file", "isfile", "isdir"):
@@ -89,6 +91,14 @@ def _is_shallow_expression(node: ast.expr) -> bool:
             if isinstance(node.left, ast.Constant):
                 return True
             if isinstance(node.left, ast.Name) and any(k in node.left.id.lower() for k in ("id", "key", "tag", "token", "name", "field")):
+                return True
+        # assert mock.called == True / assert mock.called is True / assert mock.call_count >= 1
+        if len(node.ops) == 1 and len(node.comparators) == 1:
+            left_attr = isinstance(node.left, ast.Attribute) and node.left.attr in ("called", "call_count")
+            right_const = isinstance(node.comparators[0], ast.Constant)
+            right_attr = isinstance(node.comparators[0], ast.Attribute) and node.comparators[0].attr in ("called", "call_count")
+            left_const = isinstance(node.left, ast.Constant)
+            if (left_attr and right_const) or (right_attr and left_const):
                 return True
         # assert 1 == 1, assert "a" == "a" (constant-only comparison hack)
         if isinstance(node.left, ast.Constant) and all(isinstance(c, ast.Constant) for c in node.comparators):
@@ -116,7 +126,15 @@ def _evaluate_ast_substance(tree: ast.AST, label: str) -> tuple[bool, str]:
                 func_name = node.func.id
             elif isinstance(node.func, ast.Attribute):
                 func_name = node.func.attr
+            if func_name == "sleep" and (
+                isinstance(node.func, ast.Name)
+                or (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "time")
+            ):
+                return True, f"{label} calls time.sleep() inside a verify check (arbitrary sleep); use deterministic condition waits"
             if func_name.startswith("assert") or func_name in ("raises", "fail"):
+                # Bare mock.assert_called() / assert_called_once() without args does not verify behavior/arguments
+                if func_name in ("assert_called", "assert_called_once") and not node.args and not node.keywords:
+                    continue
                 test_call_nodes.append(node)
 
     total_checks = len(assert_nodes) + len(test_call_nodes)

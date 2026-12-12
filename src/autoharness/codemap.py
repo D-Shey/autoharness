@@ -1800,3 +1800,135 @@ def format_impact_report(impact: dict[str, Any]) -> str:
     return "\n".join(lines).strip()
 
 
+_TEST_FILE_EXTS = frozenset({".py", ".java", ".kt", ".ts", ".tsx", ".js", ".jsx"})
+_FLAKY_SLEEP_RE = re.compile(r"\b(?:time\.sleep|Thread\.sleep|waitForTimeout|wait_for_timeout)\s*\(")
+_PY_UNREASONED_SKIP_RE = re.compile(
+    r"@(?:pytest\.mark\.skip|unittest\.skip)\s*(?:\(\s*(?:reason\s*=\s*['\"]\s*['\"]\s*)?\))?\s*$"
+)
+_JAVA_UNREASONED_SKIP_RE = re.compile(
+    r"@(?:Disabled|Ignore)\s*(?:\(\s*['\"]\s*['\"]\s*\))?\s*$"
+)
+_JS_UNREASONED_SKIP_RE = re.compile(r"\b(?:test|it|describe)\.skip\s*\(")
+_HARDCODED_ENV_URL_RE = re.compile(
+    r"\b(?:BASE_URL|API_URL|ENDPOINT|HOST|SERVICE_URL)\b\s*[:=]\s*['\"]https?://(?!(?:localhost|127\.0\.0\.1|0\.0\.0\.0|example\.(?:com|org|net)))\S+['\"]",
+    re.IGNORECASE,
+)
+_HARDCODED_SECRET_RE = re.compile(
+    r"\b(?:PASSWORD|SECRET|API_KEY|AUTH_TOKEN|ACCESS_TOKEN|PRIVATE_KEY)\b\s*[:=]\s*['\"]([^'\"]{8,})['\"]",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_SECRET_WORDS = ("dummy", "fake", "test", "sample", "placeholder", "changeme", "example", "xxx", "12345678")
+
+
+def _is_test_source_file(file_path: Path) -> bool:
+    """Return True if file_path looks like a test/spec source file."""
+    if file_path.suffix.lower() not in _TEST_FILE_EXTS:
+        return False
+    name_low = file_path.name.lower()
+    parts_low = {p.lower() for p in file_path.parts}
+    if parts_low & {"test", "tests", "spec", "specs", "e2e"}:
+        return True
+    return (
+        name_low.startswith("test_")
+        or name_low.endswith(("_test.py", "test.java", "tests.java", "test.kt", "tests.kt"))
+        or ".test." in name_low
+        or ".spec." in name_low
+    )
+
+
+def detect_repo_integrity(target_path: Path) -> list[dict[str, Any]]:
+    """Scan test files for Auto QA hygiene issues: raw sleep, unreasoned skips, hardcoded env URLs/secrets."""
+    root = target_path.resolve()
+    files: list[Path] = []
+    if root.is_file():
+        files = [root]
+    elif root.is_dir():
+        for p in sorted(root.rglob("*")):
+            if not p.is_file() or any(part in DEFAULT_EXCLUDES for part in p.parts):
+                continue
+            if _is_test_source_file(p):
+                files.append(p)
+
+    violations: list[dict[str, Any]] = []
+    for file_path in files:
+        try:
+            text = file_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        rel = file_path.as_posix()
+        for lineno, raw_line in enumerate(text.splitlines(), 1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith(("#", "//", "/*", "*")):
+                continue
+
+            if _FLAKY_SLEEP_RE.search(stripped):
+                violations.append({
+                    "rule": "flaky_sleep",
+                    "severity": "warning",
+                    "file": rel,
+                    "line": lineno,
+                    "symbol": stripped[:80],
+                    "message": "Avoid raw sleep/waitForTimeout in tests; use explicit condition/locator waits.",
+                })
+
+            if (
+                _PY_UNREASONED_SKIP_RE.search(stripped)
+                or _JAVA_UNREASONED_SKIP_RE.search(stripped)
+                or (_JS_UNREASONED_SKIP_RE.search(stripped) and "//" not in stripped and "reason" not in stripped.lower())
+            ):
+                violations.append({
+                    "rule": "unreasoned_skip",
+                    "severity": "major",
+                    "file": rel,
+                    "line": lineno,
+                    "symbol": stripped[:80],
+                    "message": "Skipped/Disabled test without explicit reason.",
+                })
+
+            if _HARDCODED_ENV_URL_RE.search(stripped):
+                violations.append({
+                    "rule": "hardcoded_env_url",
+                    "severity": "major",
+                    "file": rel,
+                    "line": lineno,
+                    "symbol": stripped[:80],
+                    "message": "Hardcoded non-local environment URL in test; inject via config/env fixture.",
+                })
+
+            sec_m = _HARDCODED_SECRET_RE.search(stripped)
+            if sec_m:
+                val_low = sec_m.group(1).lower()
+                if not any(w in val_low for w in _PLACEHOLDER_SECRET_WORDS) and not val_low.startswith(("$", "{", "<")):
+                    violations.append({
+                        "rule": "hardcoded_secret",
+                        "severity": "critical",
+                        "file": rel,
+                        "line": lineno,
+                        "symbol": stripped.split("=", 1)[0].strip()[:60],
+                        "message": "Potential hardcoded secret/token in test file; use env or fixture.",
+                    })
+
+    violations.sort(key=lambda x: (x.get("file", ""), x.get("line", 0), x.get("rule", "")))
+    return violations
+
+
+def format_repo_integrity_report(violations: list[dict[str, Any]]) -> str:
+    """Format Auto QA RepoIntegrity violations into clean Markdown."""
+    lines = [
+        f"# Auto QA RepoIntegrity Report ({len(violations)} issues found)",
+        "",
+        "## Summary",
+        f"- Total Hygiene Issues: {len(violations)}",
+        f"- Status: {'CLEAN (Test suite hygiene verified)' if not violations else 'VIOLATIONS DETECTED'}",
+        "",
+    ]
+    if not violations:
+        lines.append("- No raw sleeps, unreasoned skips, or hardcoded env URLs/secrets detected in test files.")
+    else:
+        lines.append("## Detected Issues")
+        for idx, v in enumerate(violations, 1):
+            lines.append(f"{idx}. [{v.get('severity', 'warning').upper()}] `{v.get('symbol')}` ({v.get('file')}:{v.get('line')})")
+            lines.append(f"   *Rule:* `{v.get('rule')}` — {v.get('message')}")
+    return "\n".join(lines).strip()
+
+

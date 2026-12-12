@@ -183,6 +183,15 @@ def cmd_codemap(args, project, catalog) -> int:
         if getattr(args, "fail_on_cycle", False) and shims:
             return 1
         return 0
+    if getattr(args, "check_integrity", False):
+        issues = codemap.detect_repo_integrity(target)
+        if getattr(args, "json", False):
+            out({"status": "warning" if issues else "ok", "total_issues": len(issues), "issues": issues})
+        else:
+            print(codemap.format_repo_integrity_report(issues))
+        if getattr(args, "fail_on_cycle", False) and issues:
+            return 1
+        return 0
     if getattr(args, "impact", None):
         call_graph = codemap.build_call_graph(cmap)
         impact_data = codemap.analyze_impact(call_graph, args.impact)
@@ -942,7 +951,7 @@ def cmd_ontology(args, project, catalog) -> int:
             print("\n".join(f"- [{m.get('section_title', m.get('section', ''))}] {m['raw']}" for m in matches) or "No ontology entries matched.")
         return 0
     if action == "check":
-        res = ontology.validate_ontology(project.root)
+        res = ontology.validate_ontology(project.root, include_docs=bool(getattr(args, "docs", False)))
         out(res)
         return 0 if res.get("status") != "drifted" else 1
 

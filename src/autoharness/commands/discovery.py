@@ -34,11 +34,16 @@ def resolve_mcp(catalog: Catalog, name: str) -> tuple[dict, str]:
     source_name = "registry.modelcontextprotocol.io"
     if not entry and name.startswith("com.docker/"):
         short = name.split("/", 1)[1]
-        for cand in registry.search_docker_mcp(short, limit=20):
-            if cand.get("server", {}).get("name") == name:
-                entry = cand
-                source_name = "docker-mcp-catalog"
-                break
+        if manifest_entry := registry.get_docker_mcp_manifest(short):
+            entry = manifest_entry
+            source_name = "docker-mcp-catalog"
+        else:
+            kw = {"fetch": lambda u: _cached_fetch(u, 8)} if getattr(registry.search_docker_mcp, "__module__", "") == "autoharness.registry" else {}
+            for cand in registry.search_docker_mcp(short, limit=20, **kw):
+                if cand.get("server", {}).get("name") == name:
+                    entry = cand
+                    source_name = "docker-mcp-catalog"
+                    break
     if not entry:
         raise HarnessError(f"{name!r} is neither a curated server ({', '.join(catalog.mcp_servers)}) nor in the MCP registry")
     return score_registry_entry(entry, catalog.trusted_mcp_publishers, catalog.trusted_mcp_namespaces).to_dict(), source_name
@@ -62,11 +67,15 @@ def resolve_skill(catalog: Catalog, spec: str) -> dict:
     repo, skill = parse_skill_spec(spec)
     installs = 0
     try:
-        for r in registry.search_skills(skill, limit=25):
+        candidates = list(registry.search_skills(skill, limit=25))
+        if repo.lower() == "nvidia/skills":
+            kw = {"fetch": lambda u: _cached_fetch(u, 8)} if getattr(registry.search_nvidia_skills, "__module__", "") == "autoharness.registry" else {}
+            candidates += registry.search_nvidia_skills(skill, limit=25, **kw)
+        for r in candidates:
             if r["spec"] == spec:
                 installs = r["installs"]
                 break
-    except OSError:
+    except (OSError, ValueError, subprocess.SubprocessError):
         pass
     return score_skill(spec, installs, catalog.trusted_skill_owners).to_dict()
 
@@ -179,12 +188,24 @@ def discovery_queries(catalog: Catalog, task_text: str) -> list[str]:
     return list(dict.fromkeys(q for q in queries if q.strip()))[:DISCOVERY_QUERIES]
 
 
+def _cached_fetch(url: str, timeout: float) -> dict:
+    """Wrap registry.quick_get_json with 24h cache for static GitHub index endpoints."""
+    if url in (registry.NVIDIA_SKILLS_TREE, registry.DOCKER_MCP_SERVERS):
+        key = f"raw:{'nvidia_tree' if url == registry.NVIDIA_SKILLS_TREE else 'docker_servers'}"
+        if cached := _read_discovery_cache(key):
+            return cached.get("payload", {})
+        data = registry.quick_get_json(url, timeout)
+        _write_discovery_cache(key, {"payload": data})
+        return data
+    return registry.quick_get_json(url, timeout)
+
+
 def search_mcp_sources(catalog: Catalog, query: str, limit: int, timeout: float = 8.0) -> tuple[list[dict], list[str]]:
     """MCP servers for a query, as trust reports with a description: Anthropic's curated plugin marketplace
     first (one fast file), then the official registry, whose search can take longer than a budget allows.
     Both sources, and each plugin's server file, are fetched at once; one source failing leaves the other's
     results: (results, the errors)."""
-    fetch = lambda url: registry.quick_get_json(url, timeout)  # noqa: E731
+    fetch = lambda url: _cached_fetch(url, timeout)  # noqa: E731
 
     def from_marketplace() -> list[dict]:
         plugins = registry.search_marketplace(query, limit=limit * 2, fetch=fetch)
@@ -247,7 +268,7 @@ def _search(catalog: Catalog, kind: str, query: str) -> dict:
     cache_key = f"{kind}:{query.strip().lower()}"
     if cached := _read_discovery_cache(cache_key):
         return cached
-    fetch = lambda url: registry.quick_get_json(url, 8)  # noqa: E731
+    fetch = lambda url: _cached_fetch(url, 8)  # noqa: E731
     try:
         if kind == "skill":
             raw_skills = _search_all_skills(query, DISCOVERY_RESULTS, fetch=fetch)

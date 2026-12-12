@@ -1077,3 +1077,31 @@ def format_perception_report(perception: dict[str, Any]) -> str:
             lines.append(f"- **[{v['severity'].upper()}] {v['rule']}:** {v['message']}")
     return "\n".join(lines)
 
+
+UI_SLOP_SUFFIXES = {".html", ".htm", ".css", ".tsx", ".jsx", ".vue", ".svelte"}
+_UI_EMOJI_HEADING = re.compile(r"<h[1-6][^>]*>[^<]*[\U0001F300-\U0001FAFF\u2728\u26A1]", re.I)
+_UI_SLOP_BADGE = re.compile(r"(?:\b(?:New\s*✨|Beta\s*🚀)|\b(?:AI-powered|Supercharge|Revolutionize)\b)", re.I)
+_UI_SHOUTY_TAG = re.compile(r"<(?:h[1-6]|button|label|a)\b[^>]*>[^<]{1,80}![^<]*</(?:h[1-6]|button|label|a)>", re.I)
+_UI_NEON_GLOW = re.compile(r"(?:bg-clip-text\s+text-transparent|drop-shadow-\[[^\]]*(?:purple|violet|8b5cf6|a855f7)|box-shadow\s*:[^;]*(?:139,\s*92,\s*246|168,\s*85,\s*247|#8b5cf6|#a855f7))", re.I)
+_UI_OFFGRID_PX = re.compile(r"\b(?:m|p|mt|mb|ml|mr|mx|my|pt|pb|pl|pr|px|py|gap)-\[(?:1|2|3|5|6|7|9|10|11|13|14|15|17|18|19)px\]")
+
+
+def detect_ui_slop(text: str, filename: str = "") -> dict[str, Any]:
+    """Detect deterministic AI UI-slop signals (inspired by heydamir/unslop signs.md)."""
+    suffix = Path(filename).suffix.lower() if filename else ".html"
+    if suffix not in UI_SLOP_SUFFIXES:
+        return {"checked": False, "clean": True, "slop_score": 0, "issues": []}
+    issues: list[dict[str, str]] = []
+    checks = (
+        ("UI_NEON_GLOW", "medium", _UI_NEON_GLOW, "uses purple/violet neon glow or gradient-text slop"),
+        ("UI_EMOJI_HEADING", "minor", _UI_EMOJI_HEADING, "uses decorative emoji inside heading tag"),
+        ("UI_SLOP_BADGE", "minor", _UI_SLOP_BADGE, "uses generic AI hype badge or copy ('New ✨', 'AI-powered', etc.)"),
+        ("UI_SHOUTY_COPY", "minor", _UI_SHOUTY_TAG, "uses exclamation mark inside UI heading/button/label"),
+        ("UI_OFFGRID_SPACING", "minor", _UI_OFFGRID_PX, "uses arbitrary non-4px-grid pixel spacing"),
+    )
+    for rule, sev, pat, msg in checks:
+        if pat.search(text):
+            issues.append({"rule": rule, "severity": sev, "message": msg})
+    score = min(100, sum(25 if i["severity"] == "medium" else 15 for i in issues))
+    return {"checked": True, "clean": len(issues) == 0, "slop_score": score, "issues": issues}
+

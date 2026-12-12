@@ -212,5 +212,6 @@ def _compute_roi_summary(totals: dict, delta: dict) -> dict:
         "harness_pass_per_1k_tokens": pass_per_1k_tok,
         "harness_pass_per_dollar": pass_per_dollar,
         "token_ratio_vs_baseline": tok_ratio,
+        "token_savings_pct": round((1.0 - tok_ratio) * 100.0, 2) if tok_ratio is not None else None,
         "workslop_risk": workslop_risk,
     }
