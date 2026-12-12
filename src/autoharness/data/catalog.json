@@ -158,7 +158,7 @@
       "permissions": {"network": "any", "filesystem": "none", "shell": false, "secrets": []}
     }
   },
-  "trusted_mcp_publishers": ["microsoft", "github", "modelcontextprotocol", "anthropics", "upstash", "cloudflare", "stripe", "supabase", "vercel", "googleapis", "aws", "awslabs", "chromedevtools", "getsentry", "neondatabase", "grafana", "xerj-org", "xerj"],
-  "trusted_mcp_namespaces": {"com.microsoft": "microsoft", "com.github": "github", "io.modelcontextprotocol": "modelcontextprotocol", "com.anthropic": "anthropics", "com.upstash": "upstash", "com.cloudflare": "cloudflare", "com.stripe": "stripe", "com.supabase": "supabase", "com.vercel": "vercel", "com.google": "googleapis", "com.amazonaws": "aws", "com.amazon.aws": "aws", "io.sentry": "getsentry", "tech.neon": "neondatabase", "com.grafana": "grafana", "org.xerj": "xerj-org"},
-  "trusted_skill_owners": ["anthropics", "microsoft", "obra", "vercel-labs", "github", "openai", "google", "cloudflare"]
+  "trusted_mcp_publishers": ["microsoft", "github", "modelcontextprotocol", "anthropics", "upstash", "cloudflare", "stripe", "supabase", "vercel", "googleapis", "aws", "awslabs", "chromedevtools", "getsentry", "neondatabase", "grafana", "xerj-org", "xerj", "docker", "nvidia", "clerk", "sonarqube", "neo4j", "linear", "notion", "atlassian", "endorlabs"],
+  "trusted_mcp_namespaces": {"com.microsoft": "microsoft", "com.github": "github", "io.modelcontextprotocol": "modelcontextprotocol", "com.anthropic": "anthropics", "com.upstash": "upstash", "com.cloudflare": "cloudflare", "com.stripe": "stripe", "com.supabase": "supabase", "com.vercel": "vercel", "com.google": "googleapis", "com.amazonaws": "aws", "com.amazon.aws": "aws", "io.sentry": "getsentry", "tech.neon": "neondatabase", "com.grafana": "grafana", "org.xerj": "xerj-org", "com.docker": "docker", "com.nvidia": "nvidia", "com.clerk": "clerk", "org.sonarsource": "sonarqube", "com.neo4j": "neo4j", "app.linear": "linear", "so.notion": "notion", "com.atlassian": "atlassian"},
+  "trusted_skill_owners": ["anthropics", "microsoft", "obra", "vercel-labs", "vercel", "github", "openai", "google", "cloudflare", "nvidia", "docker"]
 }

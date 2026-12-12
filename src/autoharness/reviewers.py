@@ -45,29 +45,55 @@ def available_run_hint() -> str:
     return "|".join(avail) if avail else "cursor|agy|claude|codex|kimi"
 
 
-def command(agent: str, root: Path, prompt_file: Path, answer_file: Path) -> tuple[list[str], str | None]:
+def select_reviewer_tier(kind: str, first_round: bool = False, final_arbiter: bool = False) -> str:
+    """Select `fast` tier for lightweight vetting / initial block-in checks, `frontier` for final & arbitration."""
+    if final_arbiter:
+        return "frontier"
+    if kind == "vet" or first_round:
+        return "fast"
+    return "frontier"
+
+
+def resolve_reviewer_model(root: Path | None, tier: str) -> str | None:
+    """Resolve configured model override for `fast` or `frontier` reviewer tier."""
+    if root is None or tier not in ("fast", "frontier"):
+        return None
+    from autoharness import config
+    key = "fast_reviewer_model" if tier == "fast" else "frontier_reviewer_model"
+    try:
+        val, _ = config.resolve(root, key)
+        return val.strip() or None
+    except (OSError, ValueError, HarnessError):
+        return None
+
+
+def command(agent: str, root: Path, prompt_file: Path, answer_file: Path,
+            tier: str = "frontier") -> tuple[list[str], str | None]:
     """The argv for a read-only, non-interactive run of `agent`, and what to send on stdin."""
     exe = resolve_executable(agent)
     if not exe:
         raise HarnessError(f"`{agent}` is not on PATH: install it, or run the critic yourself with `autoharness critic`")
     prompt = prompt_file.read_text("utf-8")
+    model = resolve_reviewer_model(root, tier)
+    model_args = ["--model", model] if model else []
     if agent == "claude":
-        return ([exe, "-p", "--permission-mode", "default", "--no-session-persistence", "--strict-mcp-config",
+        return ([exe, "-p", *model_args, "--permission-mode", "default", "--no-session-persistence", "--strict-mcp-config",
                  "--tools", ",".join(CLAUDE_TOOLS), "--allowedTools", ",".join(CLAUDE_TOOLS)], prompt)
     if agent == "codex":
-        return ([exe, "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-C", str(root),
+        return ([exe, "exec", *model_args, "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "-C", str(root),
                  "--output-last-message", str(answer_file), "-"], prompt)
     if agent == "agy":
         # agy reads its prompt from the command line only: point it at the file instead of passing pages of text
         return ([exe, "-p", f"Read the file {prompt_file} and do exactly what it says. Do not edit any file.",
-                 "--mode", "plan", "--sandbox", "--add-dir", str(root)], None)
+                 *model_args, "--mode", "plan", "--sandbox", "--add-dir", str(root)], None)
     if agent in ("cursor", "cursor-agent", "agent"):
         return ([exe, "-p", f"Read the file {prompt_file} and do exactly what it says. Do not edit any file.",
-                 "--mode", "plan", "--trust", "--workspace", str(root)], None)
+                 *model_args, "--mode", "plan", "--trust", "--workspace", str(root)], None)
     if agent == "kimi":
         # -p cannot combine with --plan, so the read-only run is instruction-based; -p uses the auto
         # permission policy and static deny rules still apply
-        return ([exe, "-p", f"Read the file {prompt_file} and do exactly what it says. Do not edit any file."], None)
+        return ([exe, "-p", f"Read the file {prompt_file} and do exactly what it says. Do not edit any file.",
+                 *model_args], None)
     raise HarnessError(f"reviewer must be one of {', '.join(AGENTS)}")
 
 
@@ -78,9 +104,9 @@ NOT_LOGGED_IN = re.compile(r"not logged in|/login|invalid api key|authentication
 
 
 def run(agent: str, root: Path, prompt_file: Path, answer_file: Path, timeout: float = DEFAULT_TIMEOUT,
-        answer_id: str = "") -> str:
+        answer_id: str = "", tier: str = "frontier") -> str:
     """Run the reviewer and return its answer, also written to `answer_file`."""
-    argv, stdin = command(agent, root, prompt_file, answer_file)
+    argv, stdin = command(agent, root, prompt_file, answer_file, tier=tier)
     env = {k: v for k, v in os.environ.items() if k not in INHERITED} | {ENV_FLAG: answer_id or "1"}
     try:
         proc = subprocess.run(argv, cwd=root, input=(stdin or "").encode("utf-8"), capture_output=True,
@@ -99,6 +125,16 @@ def run(agent: str, root: Path, prompt_file: Path, answer_file: Path, timeout: f
         raise HarnessError(f"the {agent} reviewer failed (exit {proc.returncode}): {err}")
     answer_file.write_text(stdout + "\n", "utf-8")
     return stdout
+
+
+def invoke_run(agent: str, root: Path, prompt_file: Path, answer_file: Path,
+               timeout: float = DEFAULT_TIMEOUT, answer_id: str = "", tier: str = "frontier") -> str:
+    """Invoke `run(...)`, passing `tier` when accepted by the target callable."""
+    import inspect
+    params = inspect.signature(run).parameters
+    if "tier" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return run(agent, root, prompt_file, answer_file, timeout, answer_id, tier=tier)
+    return run(agent, root, prompt_file, answer_file, timeout, answer_id)
 
 
 def run_agent_prompt(agent: str, root: Path, prompt: str, timeout: int = 300) -> dict[str, Any]:

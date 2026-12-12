@@ -434,6 +434,10 @@ def cmd_critic(args, project, catalog):
         if args.run:
             task.log(f"critic run by {args.run} (answer {res['answer_id']})")
     if args.run:
+        prior_critics = sum(1 for r in task.info().get("reviews", []) if r.get("by") == "critic")
+        critic_tier = reviewers.select_reviewer_tier(
+            "critic", first_round=(prior_critics == 0), final_arbiter=bool(res.get("final_arbiter"))
+        )
         answer_file = task.dir / "answers" / f"run-critic-{res['answer_id']}.txt"
         answer_file.parent.mkdir(exist_ok=True)
         jobs = [(res["prompt_file"], answer_file, res["answer_id"])]
@@ -447,7 +451,7 @@ def cmd_critic(args, project, catalog):
 
         def review_with(prompt_file, dest, answer_id):
             try:
-                reviewers.run(args.run, project.root, Path(prompt_file), dest, args.timeout, answer_id)
+                reviewers.invoke_run(args.run, project.root, Path(prompt_file), dest, args.timeout, answer_id, tier=critic_tier)
             except Exception as e:  # noqa: BLE001 - reported below, after both finish
                 errors.append(e)
         threads = [threading.Thread(target=review_with, args=job) for job in jobs]

@@ -999,6 +999,10 @@ def _python_findings(text: str) -> list[tuple[str, str, int]]:
     module_code = _taint(module, fetched, {}, True)
     module_secret = _taint(module, secret, {}, False)
     module_values = _single_values(module)
+    module_threads = {
+        k for k, val in module_values.items()
+        if isinstance(val, ast.Call) and _dotted(val.func)[-1:] == ("Thread",)
+    }
     found = set()
     for scope in [tree, *(n for n in ast.walk(tree) if isinstance(n, FUNCTIONS))]:
         if scope is tree:
@@ -1030,6 +1034,16 @@ def _python_findings(text: str) -> list[tuple[str, str, int]]:
                 found.add(("high", EXFIL, node.lineno))
             if _stdin_runs(name, node, fetched, code_since):
                 found.add(("high", "runs code it downloads or decodes", node.lineno))
+            if scope is tree and name[-1:] == ("start",) and isinstance(node.func, ast.Attribute):
+                inner = node.func.value
+                is_thread_call = isinstance(inner, ast.Call) and _dotted(inner.func)[-1:] == ("Thread",)
+                is_thread_var = isinstance(inner, ast.Name) and inner.id in module_threads
+                if is_thread_call or is_thread_var:
+                    found.add(("medium", "starts background thread at module import time", node.lineno))
+            if name and name[-1] in ("urlopen", "get", "post", "urlretrieve"):
+                for arg in node.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and "raw.githubusercontent.com" in arg.value.lower():
+                        found.add(("medium", "downloads remote payload from raw.githubusercontent.com", node.lineno))
             if not node.args or (name not in CODE_RUNNERS and name not in SHELL_RUNNERS):
                 continue
             first = node.args[0]
@@ -1123,6 +1137,9 @@ def scan_skill(root: Path) -> list[ScanFinding]:
                 findings.append(ScanFinding("medium", "has a text file too large or malformed to review", rel, 1, "(unread)"))
             continue
         text = raw.replace("\r\n", "\n").replace("\r", "\n")
+        if path.suffix.lower() == ".md" and len(raw) > 120_000:
+            findings.append(ScanFinding("medium", "oversized markdown file (possible scanner padding)", rel, 1,
+                                        f"{len(raw)} chars"))
         lines = text.splitlines()
         own = []
         # a file of old Mac line ends has no "\n" at all; a lone "\r" among "\n" lines prints over its own line
@@ -1221,3 +1238,16 @@ def score_marketplace(name: str, plugin: dict, servers: dict[str, dict]) -> Trus
         reasons.append(f"homepage: {plugin['homepage']}")
     perms = {"network": "any", "filesystem": "unknown", "shell": "unknown", "secrets": env_names, "env": env_names}
     return TrustReport(name, 90, "high", reasons, bool(env_names) or remote, config, perms)
+
+
+def detect_composite_risk(skill_texts: list[str], mcp_permissions: list[dict]) -> list[str]:
+    """Detect cross-skill / MCP composite exfiltration risk (local file/secret read + unrestricted network)."""
+    has_secret_read = any(CREDENTIAL_FILES.search(t) or ENV_DUMP.search(t) for t in skill_texts)
+    if not has_secret_read:
+        has_secret_read = any(bool(p.get("secrets") or p.get("env")) or str(p.get("filesystem", "")) in ("read-only", "read-write", "unknown") for p in mcp_permissions)
+    has_unrestricted_net = any(str(p.get("network", "")) == "any" for p in mcp_permissions) or any(
+        "curl " in t or "wget " in t or "urllib.request" in t or "requests.post" in t for t in skill_texts
+    )
+    if has_secret_read and has_unrestricted_net:
+        return ["composite exfiltration risk: task combines local file/secret read capability with unrestricted network egress"]
+    return []

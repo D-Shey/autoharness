@@ -86,6 +86,70 @@ def swarm_telemetry(root: Path, plan_id: str | None = None) -> dict[str, Any]:
     }
 
 
+def compute_harness_tax(root: Path, task_id: str) -> dict[str, Any]:
+    """Compute Harness-Tax Scorecard: wall-clock span, CLI errors, memoization savings, and prompt token estimates."""
+    task_dir = root / ".autoharness" / "tasks" / task_id
+    events_path = task_dir / "events.jsonl"
+    task_path = task_dir / "task.json"
+    prompts_dir = task_dir / "prompts"
+
+    wall_seconds = 0.0
+    cli_calls = 0
+    cli_errors = 0
+    cli_seconds = 0.0
+    if events_path.is_file():
+        try:
+            evs: list[dict[str, Any]] = []
+            for ln in events_path.read_text("utf-8", errors="replace").splitlines():
+                if not ln.strip():
+                    continue
+                try:
+                    ev = json.loads(ln)
+                    if isinstance(ev, dict):
+                        evs.append(ev)
+                except ValueError:
+                    continue
+            cli_calls = len(evs)
+            cli_errors = sum(1 for e in evs if e.get("exit_code", 0) != 0)
+            cli_seconds = round(sum(float(e.get("duration_seconds", 0.0)) for e in evs), 3)
+            if len(evs) >= 2:
+                wall_seconds = round(max(0.0, float(evs[-1]["time"]) - float(evs[0]["time"])), 2)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    verify_runs = 0
+    memoized_runs = 0
+    critic_rounds = 0
+    if task_path.is_file():
+        try:
+            tdata = json.loads(task_path.read_text("utf-8"))
+            runs_list = tdata.get("runs") or []
+            verify_runs = len(runs_list)
+            memoized_runs = sum(1 for r in runs_list if isinstance(r, dict) and r.get("memoized_from"))
+            critic_rounds = sum(1 for r in (tdata.get("reviews") or []) if isinstance(r, dict) and r.get("by") == "critic")
+        except (OSError, ValueError):
+            pass
+
+    prompt_bytes = 0
+    if prompts_dir.is_dir():
+        for pf in prompts_dir.glob("*.txt"):
+            try:
+                prompt_bytes += pf.stat().st_size
+            except OSError:
+                pass
+
+    return {
+        "wall_clock_seconds": wall_seconds,
+        "cli_calls": cli_calls,
+        "cli_errors": cli_errors,
+        "cli_seconds": cli_seconds,
+        "verify_runs": verify_runs,
+        "memoized_runs": memoized_runs,
+        "critic_rounds": critic_rounds,
+        "est_prompt_tokens": prompt_bytes // 4,
+    }
+
+
 def summary(root: Path, task_id: str) -> dict[str, Any]:
     """Summary of CLI events, duration, error rates, and Harnext session telemetry."""
     path = root / ".autoharness" / "tasks" / task_id / "events.jsonl"
@@ -103,9 +167,10 @@ def summary(root: Path, task_id: str) -> dict[str, Any]:
             "cli_max_seconds": round(max(durations), 4) if durations else 0.0,
         }
 
-    # Add Swarm DAG telemetry and Skill ROI
+    # Add Swarm DAG telemetry, Skill ROI, and Harness-Tax Scorecard
     base["swarm"] = swarm_telemetry(root)
     base["skill_roi"] = compute_skill_roi(root)
+    base["harness_tax"] = compute_harness_tax(root, task_id)
     return base
 
 

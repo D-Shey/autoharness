@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from autoharness import agents, answers, config, egress, evidence, history, lessons, library, reviewers, runs, vet
+from autoharness import agents, answers, config, egress, evidence, history, lessons, library, reviewers, runs, trust, vet
 from autoharness.commands.common import EXIT_APPROVAL, cli_ref, need_approval, out
 from autoharness.commands.discovery import local_mcp_name, resolve_mcp, resolve_skill
 from autoharness.commands.reviews import RETOLD, read_answer
@@ -17,6 +17,30 @@ def already_kept(project, kind: str, name: str) -> int:
     out({"status": "ok", "already_installed": name, "kept": project.kept()[kind][name].get("task"),
          "next": "An earlier task kept this in the project; use it as is."})
     return 0
+
+
+def _task_composite_warnings(task: Task, extra_permissions: dict | None = None) -> list[str]:
+    """Check installed task skills and MCP permissions for composite exfiltration risk."""
+    skill_texts: list[str] = []
+    for name in task.skills_lock():
+        md = skill_dir(task.skills_dir, name) / "SKILL.md"
+        if md.is_file():
+            try:
+                skill_texts.append(md.read_text("utf-8", errors="replace"))
+            except OSError:
+                pass
+    mcp_perms: list[dict] = []
+    if extra_permissions:
+        mcp_perms.append(extra_permissions)
+    for entry in task.mcp_lock().values():
+        if not isinstance(entry, dict):
+            continue
+        if isinstance(entry.get("permissions"), dict):
+            mcp_perms.append(entry["permissions"])
+        elif isinstance(entry.get("config"), dict):
+            cfg = entry["config"]
+            mcp_perms.append({"network": "any" if ("url" in cfg or "command" in cfg) else "none"})
+    return trust.detect_composite_risk(skill_texts, mcp_perms)
 
 
 def cmd_add(args, project, catalog):
@@ -62,7 +86,7 @@ def cmd_add(args, project, catalog):
                  "next": "Already configured in the agent's MCP config; use its tools directly without restarting."})
             return 0
         warnings = retold + task.add_mcp(local, report["config"], source=source, permissions=report["permissions"],
-                                trust={"score": report["score"], "level": report["level"]}, direct=args.direct)
+                                trust={"score": report["score"], "level": report["level"]}, direct=args.direct) + _task_composite_warnings(task, report["permissions"])
         secrets = report["permissions"].get("env") or report["permissions"].get("secrets", [])
         agent = task.agent
         env_note = (f" The user must set env vars: {', '.join(secrets)} (visible to the agent process)." if secrets else "")
@@ -107,7 +131,7 @@ def cmd_add(args, project, catalog):
         missing = missing_tools(where)
         warnings = retold + ([f"its dependencies name {', '.join(missing)}, not found on PATH: check that the parts "
                               "you need run here before relying on it (a library listed there is not a command)"]
-                             if missing else [])
+                             if missing else []) + _task_composite_warnings(task)
         out({"status": "ok", "added": skill, "skill_md": str(where / "SKILL.md"),
              **({"missing_tools": missing} if missing else {}), **({"warnings": warnings} if warnings else {}),
              "scan_findings": [f.__dict__ for f in findings],
@@ -181,7 +205,8 @@ def cmd_vet(args, project, catalog):
         answer_file = task.dir / "answers" / f"run-vet-{nonce}.txt"
         answer_file.parent.mkdir(exist_ok=True)
         try:
-            reviewers.run(args.run, project.root, Path(prompt_file), answer_file, args.timeout, nonce)
+            vet_tier = reviewers.select_reviewer_tier("vet")
+            reviewers.invoke_run(args.run, project.root, Path(prompt_file), answer_file, args.timeout, nonce, tier=vet_tier)
         except HarnessError as e:
             with write_lock(project):
                 answers.cancel(task, nonce)
@@ -268,9 +293,14 @@ def cmd_status(args, project, catalog):
         if len(lines) > STATUS_LOG_LINES:
             log = "\n".join([f"... {len(lines) - STATUS_LOG_LINES} earlier lines: `autoharness status --full`",
                              *lines[-STATUS_LOG_LINES:]])
+    from autoharness import telemetry
     out({"task": info, "mcp": task.mcp_lock(),
          "skills": {k: {"spec": v["spec"], "trust": v["trust"]} for k, v in task.skills_lock().items()},
-         "kept": kept_summary(project)} | unapproved | {"checked": runs.summary(task), "log": log})
+         "kept": kept_summary(project)} | unapproved | {
+             "checked": runs.summary(task),
+             "harness_tax": telemetry.compute_harness_tax(project.root, task.id),
+             "log": log,
+         })
     return 0
 
 

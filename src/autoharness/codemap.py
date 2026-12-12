@@ -901,6 +901,62 @@ def format_anti_shim_report(violations: list[dict[str, Any]]) -> str:
     return "\n".join(lines).strip()
 
 
+def _max_control_nesting(node: ast.AST, depth: int = 0) -> int:
+    """Compute maximum control-flow nesting depth inside a function AST node."""
+    nesting_types = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.With, ast.AsyncWith)
+    best = depth
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        next_depth = depth + 1 if isinstance(child, nesting_types) else depth
+        best = max(best, _max_control_nesting(child, next_depth))
+    return best
+
+
+def analyze_maintainability(
+    file_path: Path,
+    max_function_lines: int = 80,
+    max_nesting_depth: int = 5,
+) -> list[dict[str, Any]]:
+    """Inspect Python source for GoodCodeBench maintainability smells (oversized functions, deep nesting)."""
+    try:
+        source = file_path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(source, filename=str(file_path))
+    except (OSError, SyntaxError):
+        return []
+
+    findings: list[dict[str, Any]] = []
+    fname = file_path.name
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        span = (getattr(node, "end_lineno", node.lineno) or node.lineno) - node.lineno + 1
+        if span > max_function_lines:
+            findings.append({
+                "rule": "OVERSIZED_FUNCTION",
+                "severity": "major",
+                "file": fname,
+                "line": node.lineno,
+                "symbol": node.name,
+                "value": span,
+                "limit": max_function_lines,
+                "message": f"Function '{node.name}' spans {span} lines (limit {max_function_lines}); consider splitting.",
+            })
+        depth = _max_control_nesting(node)
+        if depth > max_nesting_depth:
+            findings.append({
+                "rule": "EXCESSIVE_NESTING",
+                "severity": "major",
+                "file": fname,
+                "line": node.lineno,
+                "symbol": node.name,
+                "value": depth,
+                "limit": max_nesting_depth,
+                "message": f"Function '{node.name}' reaches nesting depth {depth} (limit {max_nesting_depth}); use early returns.",
+            })
+    return findings
+
+
 def scan_ast_policies(
     root_path: Path,
     max_depth: int = 5,

@@ -6,7 +6,35 @@ All notable changes to AutoHarness are listed here. The format follows
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-12
+
+Major release focused on verification speed, token economy, stagnation prevention, and crash-safe task recovery (F1–F7, Q1):
+
 ### Added
+- **Multi-Target Verification & Fail-Closed Run Memoization** (`runs.py`, `cli.py`):
+  - Comma-separated `--for B1,B2,E1` targets in `autoharness verify run` via `parse_purposes`.
+  - Input-bounded run memoization (`find_memoized_run`, `has_external_path_reference`) reusing identical passed runs on matching `tree_state` and `inputs_digest` (bypassed with `--no-cache`).
+- **Critic Payload Diet & KV-Cache Prefix Pinning** (`evidence.py`):
+  - `latest_by_slot` deduplication for `component`, `facts`, and `stencil` evidence, plus compact `summarize_stencil_for_critic` (≤35 lines) and stable prefix ordering in `critic_prompt`.
+- **Incremental Brief Patching & Tier-0 AST Contradiction Gate** (`commands/briefing.py`, `evidence.py`, `cli.py`):
+  - `autoharness brief --patch` (`_merge_brief_draft`) for incremental updates and draft recovery on validation failure.
+  - Unicode/Cyrillic stopword-aware `_normalize_constraint_tokens` and `verify_brief_code_consistency` blocking imports of packages marked `skip` in the brief.
+- **Local-First Init & 24h Discovery TTL Cache** (`commands/discovery.py`, `commands/lifecycle.py`):
+  - `should_skip_remote_discovery` fast-path when local skills or built-in MCP servers already cover domains.
+  - 24-hour file cache (`_read_discovery_cache` / `_write_discovery_cache`), `trust >= 40` filtering, and ASCII query canonicalization.
+- **GoodCodeBench AST Maintainability & Anti-Hack Sentinel** (`codemap.py`, `runs.py`, `evidence.py`):
+  - `analyze_maintainability` detecting `OVERSIZED_FUNCTION` and `EXCESSIVE_NESTING`, surfaced in `evidence diff` and `critic_prompt`.
+  - Constant-only comparison detection (`assert 1 == 1`) in `_is_shallow_expression`.
+- **Stagnation Detector, Early Pivot & Tabu Memory** (`runs.py`, `evidence.py`, `commands/lifecycle.py`):
+  - `compute_failure_signature` and `detect_run_stagnation` flagging consecutive identical failures per `--for` target in `verify run`.
+  - `zero_gain_early_pivot` on critic round `>= 2` without coverage gain, persisting deduplicated `tabu_approaches` (capped at 12) and surfacing `Tabu Approaches` in `critic_prompt`.
+- **Harness-Tax Scorecard & Tiered Reviewer Routing** (`telemetry.py`, `reviewers.py`, `config.py`, `commands/reviews.py`, `commands/tools.py`):
+  - `compute_harness_tax` (wall-clock, CLI calls/errors/seconds, verify/memoized runs, critic rounds, est. prompt tokens) surfaced in `status`, `teardown`, and `telemetry.summary`.
+  - `fast_reviewer_model` / `frontier_reviewer_model` config settings with `select_reviewer_tier`, `resolve_reviewer_model`, and `invoke_run` routing `vet` and round-1 `critic` to `fast` and subsequent/arbiter rounds to `frontier` while preserving 6-arg mock compatibility.
+- **Per-Task `scratch/` Quarantine, `salvage` & Component Composition** (`commands/lifecycle.py`, `cli.py`, `evidence.py`):
+  - `cmd_init` isolates `.autoharness/tasks/<id>/scratch/` in both `light` and `full` modes.
+  - `autoharness salvage [task_id] [--force]` safely recovers stale/interrupted tasks under `transactions.locked`, extracts hindsight lessons, and clears `.autoharness/active`.
+  - `check_component_composition` verifies AST `ImportFrom` interfaces across isolated Python `component` files (including `AnnAssign` exports).
 - **Post-Verification Diff Minimization (DRA)** (`evidence.py`): `analyze_diff_residue` integrated into `add_diff` to detect residual debug prints, unused edits, and whitespace-only diffs.
 - **Deterministic Git Worktree Hygiene** (`swarm.py`, `commands/lifecycle.py`): `cleanup_stale_worktrees` invoked automatically during `teardown`.
 - **Structural Shell/Bash & DB Risk Analysis** (`consequence.py`): structural command analysis and reversibility tiering integrated into `hooks.py` and `gateway.py`.

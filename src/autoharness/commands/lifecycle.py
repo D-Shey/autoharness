@@ -7,11 +7,12 @@ from autoharness import agents, config, evidence, followups, journal, lessons, l
 from autoharness.commands.briefing import _mcp_not_used, _skills_not_installed
 from autoharness.commands.common import cli_ref, out
 from autoharness.commands.discovery import (REJECTED_NEXT, discover, local_skills, recipe_queries,
-                                            rejected_before, suggestions, unapproved_warning)
+                                            rejected_before, should_skip_remote_discovery, suggestions,
+                                            unapproved_warning)
 from autoharness.commands.meta import RIPE_NEXT
 from autoharness.commands.skills import stale_skills
 from autoharness.env import HarnessError, parse_skill_spec
-from autoharness.hooks import _earlier_level, _routine, check_owner, session_state, write_lock
+from autoharness.hooks import STALE_HOURS, _earlier_level, _routine, check_owner, idle_hours, session_state, write_lock
 
 VERIFY_KINDS = ("browser", "api", "api-client", "logs", "database")
 
@@ -131,11 +132,18 @@ def cmd_init(args, project, catalog):
                                    "run `autoharness mode full` now")
         result["next"] = ("Use the tools already available and verify the result. If you need a new capability, "
                           "run `autoharness mode full` before discovering or adding tools. End with `autoharness teardown`.")
+        scratch_dir = task.dir / "scratch"
+        scratch_dir.mkdir(exist_ok=True)
+        result["scratch_dir"] = str(scratch_dir)
     else:
         agent = task.agent
         matches = recipes.match(args.task)
+        scratch_dir = task.dir / "scratch"
+        scratch_dir.mkdir(exist_ok=True)
+        builtin = agents.builtin_mcp(agent.name)
         result |= {"agent": {"name": agent.name, "mcp_config": agent.mcp_file, "skills_dir": agent.skills_dir},
-                   "suggested": suggestions(catalog, classified, agents.builtin_mcp(agent.name)),
+                   "scratch_dir": str(scratch_dir),
+                   "suggested": suggestions(catalog, classified, builtin),
                    "recipes": [{"score": s, "name": r["name"], "capabilities": r["capabilities"],
                                 "mcp": list(r["mcp"]), "skills": r["skills"], "queries": r.get("queries", [])}
                                for s, r in matches],
@@ -147,7 +155,11 @@ def cmd_init(args, project, catalog):
                 if rec := lessons.record(kind, item["name"]):   # earlier tasks only, before this offer counts
                     item["record"] = rec
                 lessons.bump(kind, item["name"], "offered")
-        result["discovered"] = discovered = cli_ref("discover", discover)(catalog, about, recipe_queries(matches))
+        if should_skip_remote_discovery(classified, result.get("local", []), builtin):
+            discovered = [{"skipped": "covered locally (use `autoharness search` for remote options)"}]
+        else:
+            discovered = cli_ref("discover", discover)(catalog, about, recipe_queries(matches))
+        result["discovered"] = discovered
         task.record_discovery(discovered)
         if rejected := rejected_before(project, task.id, result):
             result["rejected_before"] = rejected
@@ -364,11 +376,44 @@ def cmd_teardown(args, project, catalog):
             "you only reported"
             + (f", and these brief items were never checked: {', '.join(checked['unchecked_items'])}"
                if checked["unchecked_items"] else "") + ".")
+    from autoharness import telemetry
     out({"status": "ok", "policy": policy, "policy_source": source} | result | {"checked": checked}
+        | {"harness_tax": telemetry.compute_harness_tax(project.root, task.id)}
         | ({"lessons": learned} if learned else {})
         | ({"postmortem": pm_report} if pm_report else {})
         | {"recipe_saved": saved} | ({"followups": found} if found else {}) | {"next": nxt}
         | ({"warnings": warnings} if warnings else {}))
+    return 0
+
+
+def cmd_salvage(args, project, catalog):
+    """Safely salvage an interrupted/stale active task, preserving hindsight lessons and clearing the active lock."""
+    import time as _time
+    from autoharness import transactions
+    tid = getattr(args, "task_id", None) or project.active_id()
+    if not tid:
+        raise HarnessError("no active task to salvage")
+    task = project.task(tid)
+    idle = idle_hours(task)
+    if not getattr(args, "force", False) and idle < STALE_HOURS:
+        raise HarnessError(
+            f"task {task.id} is still fresh ({idle:.1f}h < {STALE_HOURS}h); pass --force to salvage anyway"
+        )
+    with transactions.locked(project.root):
+        from datetime import datetime, timezone
+        hindsight = lessons.extract_hindsight_lessons(task)
+        task._update_info(status="salvaged", salvaged_at=datetime.now(timezone.utc).isoformat())
+        task.log(f"salvaged interrupted session (idle {idle:.1f}h)")
+        active_file = project.root / ".autoharness" / "active"
+        if active_file.is_file() and active_file.read_text("utf-8").strip() == task.id:
+            active_file.unlink(missing_ok=True)
+    out({
+        "status": "salvaged",
+        "task_id": task.id,
+        "idle_hours": round(idle, 2),
+        "hindsight_lessons": hindsight,
+        "next": "Active lock cleared and hindsight lessons extracted.",
+    })
     return 0
 
 
@@ -388,13 +433,16 @@ def cmd_verify(args, project, catalog):
             raise HarnessError("verify run decides by the exit code and keeps the output itself: drop --passed "
                                "and --evidence")
         items = [i["id"] for i in runs.brief_items(info.get("brief", {}))]
-        purpose = (args.purpose or "").strip()
-        purpose = purpose.upper() if purpose.upper() in items else purpose
-        if purpose and items and purpose not in items + [runs.PRESERVE]:
-            raise HarnessError(f"--for {purpose!r} is not a brief item: use one of {', '.join(items)} "
-                               f"or {runs.PRESERVE}")
+        raw_purposes = runs.parse_purposes(args.purpose or "")
+        normalized = [p.upper() if p.upper() in items else p for p in raw_purposes]
+        for p in normalized:
+            if items and p not in items + [runs.PRESERVE]:
+                raise HarnessError(f"--for {p!r} is not a brief item: use one of {', '.join(items)} "
+                                   f"or {runs.PRESERVE}")
+        purpose = ",".join(normalized)
         item = runs.run(task, command, args.name or "", purpose, args.timeout,
-                        redact=not getattr(args, "no_redact", False))
+                        redact=not getattr(args, "no_redact", False),
+                        use_cache=not getattr(args, "no_cache", False))
         with write_lock(project):
             audit.append(task, "run", **{k: item[k] for k in ("n", "command", "for", "exit", "passed")})
         if item.get("trivial"):
@@ -409,14 +457,18 @@ def cmd_verify(args, project, catalog):
         warnings = []
         if item.get("hollow_check"):
             warnings.append(f"hollow check: {item.get('hollow_reason')}")
+        if item.get("stagnation_detected"):
+            warnings.append("stagnation detected: consecutive identical failure_signature; pivot approach before retrying")
         hollow_hint = (f" Warning: run #{item['n']} is a hollow check ({item.get('hollow_reason')}); rigorous assertions are required before self-review."
                        if item.get("hollow_check") else "")
+        stag_hint = (" Stagnation detected (repeated failure_signature): change your approach instead of micro-tweaking."
+                     if item.get("stagnation_detected") else "")
         res_data: dict[str, object] = {
             "status": "passed" if item["passed"] else "failed",
             "run": item,
             "next": (f"The check {changed}: teardown shows this; tell the user why the check changed. "
                      if changed and item["passed"] else "")
-                    + comp_hint + hollow_hint
+                    + comp_hint + hollow_hint + stag_hint
                     + (" Recorded as checked on the current code. An edit to the code makes this run stale: run it "
                        "again after your last change." if item["passed"] else
                        f"The check failed (exit {item['exit']}); the whole output is in {item['log']}. Fix the "

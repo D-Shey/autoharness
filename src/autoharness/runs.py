@@ -90,6 +90,9 @@ def _is_shallow_expression(node: ast.expr) -> bool:
                 return True
             if isinstance(node.left, ast.Name) and any(k in node.left.id.lower() for k in ("id", "key", "tag", "token", "name", "field")):
                 return True
+        # assert 1 == 1, assert "a" == "a" (constant-only comparison hack)
+        if isinstance(node.left, ast.Constant) and all(isinstance(c, ast.Constant) for c in node.comparators):
+            return True
         # assert x != "" or assert x != [] (mere non-emptiness check)
         if len(node.ops) == 1 and isinstance(node.ops[0], ast.NotEq):
             if isinstance(node.comparators[0], (ast.Constant, ast.List, ast.Dict, ast.Set)):
@@ -674,27 +677,136 @@ def _run_shell_command(command: str, cwd: Path, timeout: float,
         _close_job_handle(job_handle)
 
 
+def parse_purposes(raw: str) -> list[str]:
+    """Parse single or comma-separated `--for` targets (e.g. 'B1,B2,E1' or 'preserve')."""
+    out: list[str] = []
+    for part in (raw or "").split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        norm = PRESERVE if tok.lower() == PRESERVE else tok
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
+def has_external_path_reference(command: str, root: Path) -> bool:
+    """Return True if `command` references paths outside `root`, inline file I/O, or external DBs (fail-closed)."""
+    import shlex
+    if re.search(r"\b(?:open|Path|read_text|read_bytes|sqlite3\.connect)\s*\(", command):
+        return True
+    try:
+        tokens = shlex.split(command, posix=(os.name != "nt"))
+    except ValueError:
+        tokens = command.split()
+    root_resolved = root.resolve()
+    for raw_tok in tokens:
+        tok = raw_tok.strip("\"'`,;")
+        if not tok or tok.startswith("-"):
+            continue
+        if tok.lower().endswith((".db", ".sqlite", ".sqlite3")):
+            return True
+        if ".." in Path(tok).parts:
+            return True
+        if re.match(r"^[A-Za-z]:[/\\]", tok) or (tok.startswith("/") and len(tok) > 1):
+            try:
+                cand = Path(tok).resolve()
+                if cand != root_resolved and root_resolved not in cand.parents:
+                    return True
+            except OSError:
+                return True
+    return False
+
+
+def find_memoized_run(items: list[dict], command: str, root: Path) -> dict | None:
+    """Return a prior passing non-hollow run with identical command and working-tree fingerprint."""
+    if has_external_path_reference(command, root):
+        return None
+    fp = fingerprint(root)
+    for r in reversed(items):
+        if (
+            r.get("command") == command
+            and r.get("passed") is True
+            and not r.get("trivial")
+            and not r.get("hollow_check")
+            and r.get("fingerprint") == fp
+            and r.get("log")
+            and Path(r["log"]).is_file()
+        ):
+            return r
+    return None
+
+
 def run(task: Task, command: str, name: str = "", purpose: str = "", timeout: float = DEFAULT_TIMEOUT,
-        redact: bool = True) -> dict:
+        redact: bool = True, use_cache: bool = True) -> dict:
     """Run `command` in the project root through the shell and record it. Passed means exit code 0."""
     if not command.strip():
         raise HarnessError("give the command to run, e.g. `autoharness verify run \"pytest -q\"`")
     root = task.project.root
     name = name or command.split()[0]
+    safe_command = command
+    if redact:
+        from autoharness import secrets
+        safe_command = secrets.redact_secrets(command)
+    if use_cache:
+        with transactions.locked(root):
+            items = task.info().get("runs", [])
+            cached = find_memoized_run(items, safe_command, root)
+            if cached is not None:
+                n = len(items) + 1
+                item = {
+                    "n": n, "name": name, "command": safe_command, "for": purpose,
+                    "exit": 0, "passed": True, "seconds": 0.0, "log": cached["log"],
+                    "fingerprint": cached["fingerprint"], "skim": cached.get("skim", ""),
+                    "memoized_from": cached["n"],
+                    "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                }
+                task._update_info(runs=items + [item])
+                task.log(f"run #{n} `{safe_command}`" + (f" for {purpose}" if purpose else "")
+                         + f": passed (memoized from run #{cached['n']})")
+                return item | {"tail": cached.get("skim", "")}
     started = time.monotonic()
     # the project lock is not held while the check runs (a test suite may take minutes): only for the record
     code, raw, timed_out = _run_shell_command(command, root, timeout)
     seconds = round(time.monotonic() - started, 2)
     output = raw.decode("utf-8", "replace")
-    safe_command = command
     if redact:
         from autoharness import secrets
         output = secrets.redact_secrets(output)
-        safe_command = secrets.redact_secrets(command)
     with transactions.locked(root):
         items = task.info().get("runs", [])
         n = len(items) + 1
         return _record(task, items, n, safe_command, name, purpose, code, timed_out, seconds, output)
+
+
+def compute_failure_signature(output: str, exit_code: int | None) -> str:
+    """Normalize a failing command output into a stable 16-char hash for stagnation detection."""
+    lines = [ln.strip() for ln in (output or "").splitlines() if ln.strip()]
+    anchors = [
+        ln for ln in lines
+        if re.search(r"(?:Error|Exception|FAILED|AssertionError|Traceback)", ln)
+    ]
+    core = "\n".join(anchors[-4:] if anchors else lines[-4:])
+    core = re.sub(r"0x[0-9a-fA-F]+", "0xADDR", core)
+    core = re.sub(r"[A-Za-z]:\\[^\s'\"]+|/tmp/[^\s'\"]+", "<PATH>", core)
+    core = re.sub(r"\d+\.\d+s", "<TIME>", core)
+    payload = f"exit={exit_code}\n{core}".encode("utf-8", errors="replace")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def detect_run_stagnation(items: list[dict], purpose: str, failure_sig: str) -> bool:
+    """Return True if the immediately preceding failed run for an overlapping `--for` target had the same signature."""
+    if not failure_sig:
+        return False
+    targets = set(parse_purposes(purpose))
+    for r in reversed(items):
+        if r.get("passed"):
+            continue
+        r_targets = set(parse_purposes(r.get("for", "")))
+        if targets and r_targets and not (targets & r_targets):
+            continue
+        return r.get("failure_signature") == failure_sig
+    return False
 
 
 def _record(task: Task, items: list, n: int, command: str, name: str, purpose: str, code: int | None,
@@ -709,6 +821,8 @@ def _record(task: Task, items: list, n: int, command: str, name: str, purpose: s
     skimmed = skim_output(output, exit_code=code, budget_chars=2500, max_lines=40)
     hollow, hollow_reason = detect_hollow_check(command, root=root)
     failure_ctx = None
+    failure_sig = ""
+    stagnated = False
     if code != 0:
         from autoharness import sentinel
         failure_ctx = sentinel.capture_failure_context(
@@ -717,13 +831,17 @@ def _record(task: Task, items: list, n: int, command: str, name: str, purpose: s
             code if code is not None else -1,
             output,
         )
+        failure_sig = compute_failure_signature(output, code)
+        stagnated = detect_run_stagnation(items, purpose, failure_sig)
     item = {"n": n, "name": name, "command": command, "for": purpose, "exit": code, "passed": code == 0,
             "seconds": seconds, "log": str(log), "fingerprint": fingerprint(root),
             "skim": skimmed,
             "time": time.strftime("%Y-%m-%dT%H:%M:%S")} | ({"timed_out": True} if timed_out else {}) \
            | ({"trivial": True} if is_trivial(command) else {}) \
            | ({"hollow_check": True, "hollow_reason": hollow_reason} if hollow else {}) \
-           | ({"failure_capture": failure_ctx} if failure_ctx else {})
+           | ({"failure_capture": failure_ctx} if failure_ctx else {}) \
+           | ({"failure_signature": failure_sig} if failure_sig else {}) \
+           | ({"stagnation_detected": True} if stagnated else {})
     task._update_info(runs=items + [item])
     task.log(f"run #{n} `{command}`" + (f" for {purpose}" if purpose else "")
              + f": {'passed' if item['passed'] else 'failed'} (exit {code})"
@@ -732,7 +850,7 @@ def _record(task: Task, items: list, n: int, command: str, name: str, purpose: s
 
 
 def latest_for(task: Task, purpose: str) -> dict | None:
-    found = [r for r in task.info().get("runs", []) if r.get("for") == purpose]
+    found = [r for r in task.info().get("runs", []) if purpose in parse_purposes(r.get("for", ""))]
     return found[-1] if found else None
 
 
@@ -795,15 +913,16 @@ def changed_after_failing(items: list) -> dict[int, str]:
     found: dict[int, str] = {}
     failed: dict[str, list[str]] = {}
     for r in items:
-        purpose = r.get("for")
-        if not purpose:
+        purposes = parse_purposes(r.get("for", ""))
+        if not purposes:
             continue
-        if not r["passed"]:
-            failed.setdefault(purpose, [])
-            if r["command"] not in failed[purpose]:
-                failed[purpose].append(r["command"])
-        elif failed.get(purpose) and r["command"] not in failed[purpose]:
-            found[r["n"]] = f"changed after it failed: was `{failed[purpose][-1]}`, now `{r['command']}`"
+        for purpose in purposes:
+            if not r["passed"]:
+                failed.setdefault(purpose, [])
+                if r["command"] not in failed[purpose]:
+                    failed[purpose].append(r["command"])
+            elif failed.get(purpose) and r["command"] not in failed[purpose]:
+                found[r["n"]] = f"changed after it failed: was `{failed[purpose][-1]}`, now `{r['command']}`"
     return found
 
 
@@ -849,7 +968,8 @@ def summary(task: Task) -> dict:
         coverage = {k: f"{v} (stale)" for k, v in coverage.items()}
     items = []
     for item in brief_items(info.get("brief", {})):
-        runs = [r for r in ran if r["for"] in (item["id"], PRESERVE if item["id"].startswith("P") else None)]
+        targets = {item["id"]} | ({PRESERVE} if item["id"].startswith("P") else set())
+        runs = [r for r in ran if targets & set(parse_purposes(r.get("for", "")))]
         good = [r for r in runs if r["passed"] and r["code"] != "stale" and not r.get("not_a_check") and not r.get("hollow_check")]
         items.append({"id": item["id"], "text": item["text"],
                       "run": f"run #{good[-1]['n']} passed" if good else

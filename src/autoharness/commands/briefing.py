@@ -110,8 +110,8 @@ def _normalize_constraint_tokens(s: str) -> list[str]:
     s_low = s.lower()
     for k, v in CONTRACTIONS.items():
         s_low = s_low.replace(k, v)
-    words = re.findall(r"\b[a-z0-9_-]+\b", s_low)
-    stopwords = {"the", "a", "an", "and", "or", "to", "in", "on", "of", "for", "with", "at", "by", "from", "using", "use", "into", "this", "each"}
+    words = re.findall(r"[\w-]+", s_low, flags=re.UNICODE)
+    stopwords = {"the", "a", "an", "and", "or", "to", "in", "on", "of", "for", "with", "at", "by", "from", "using", "use", "into", "this", "each", "для", "или", "без", "при", "что", "как", "это", "все"}
     return [w for w in words if len(w) >= 3 and w not in stopwords]
 
 
@@ -193,9 +193,48 @@ EXPECTS_HOW = (
     "your choice: check it against what they would expect.")
 
 
+_BRIEF_REQUIRED_FIELDS = ("gaps", "goal", "domains", "method", "inputs", "expects", "constraints", "candidates")
+_BRIEF_ALL_FIELDS = _BRIEF_REQUIRED_FIELDS + (
+    "verify", "verify_template", "fidelity", "components", "techniques", "review", "preserve", "bounds", "assumptions"
+)
+
+
+def _merge_brief_draft(args, task) -> None:
+    """Save non-None brief fields to brief.draft.json atomically; when --patch is set, merge missing fields."""
+    import json
+    from autoharness import transactions
+    draft_path = task.dir / "brief.draft.json"
+    draft: dict = {}
+    if draft_path.is_file():
+        try:
+            loaded = json.loads(draft_path.read_text("utf-8"))
+            if isinstance(loaded, dict):
+                draft = loaded
+        except (OSError, ValueError):
+            draft = {}
+    if getattr(args, "patch", False):
+        if not draft:
+            raise HarnessError("no brief.draft.json found for --patch: submit a full `autoharness brief` first")
+        for field in _BRIEF_ALL_FIELDS:
+            if getattr(args, field, None) is None and field in draft:
+                setattr(args, field, draft[field])
+    updated = {f: getattr(args, f) for f in _BRIEF_ALL_FIELDS if getattr(args, f, None) is not None}
+    if updated:
+        try:
+            transactions.atomic_write(draft_path, json.dumps(updated, ensure_ascii=False, indent=2).encode("utf-8"))
+        except OSError:
+            pass
+    missing = [f"--{f}" for f in _BRIEF_REQUIRED_FIELDS if getattr(args, f, None) is None]
+    if missing:
+        if not getattr(args, "patch", False):
+            raise SystemExit(2)
+        raise HarnessError(f"brief --patch is missing {', '.join(missing)}")
+
+
 def cmd_brief(args, project, catalog):
     from autoharness import verification
     task = project.task()
+    _merge_brief_draft(args, task)
     if bool(args.verify) == bool(args.verify_template):
         raise HarnessError("brief requires either --verify or --verify-template")
     verify = verification.guide(args.verify_template)["brief_verify"] if args.verify_template else args.verify

@@ -466,6 +466,13 @@ The following commands expose configuration inventory, experimental candidate sc
 - **Skill ROI Telemetry**: `telemetry.py` (`compute_skill_roi`) and `lessons.py` (`skill_roi_recommendations`) correlate installed skills with verification pass rates, critic findings, `outcomes.json`, and `insights.json`.
 - **Lazy Skills over MCP & Elicitation**: `gateway.py` exposes `harness_skills_list`, `harness_skill_load` (compact metadata discovery and on-demand section loading), and `harness_elicit` (`elicitation/create` protocol round-trip with client capability tracking).
 
+### 20. Verification Speed, Token Economy & Crash-Safe Recovery (v1.3.0)
+- **Multi-Target Verification & Input-Bounded Memoization**: `verify run "<cmd>" --for B1,B2,E1` satisfies multiple brief items in one run and reuses identical passed runs on matching `tree_state` and `inputs_digest` (bypass with `--no-cache`).
+- **Critic Payload Diet & Tiered Reviewer Routing**: `latest_by_slot` deduplicates `component`/`facts`/`stencil` evidence and pins stable prompt prefixes; `select_reviewer_tier` routes `vet` and round-1 `critic` to `fast_reviewer_model` and subsequent/arbiter rounds to `frontier_reviewer_model`.
+- **Stagnation Detector, Early Pivot & Tabu Memory**: `compute_failure_signature` and `detect_run_stagnation` flag repeated identical failures; `zero_gain_early_pivot` triggers `needs_approach` on critic round `>= 2` without coverage gain and persists deduplicated `tabu_approaches`.
+- **Incremental Briefs & Tier-0 AST Gates**: `brief --patch` updates existing briefs or recovers failed drafts; `verify_brief_code_consistency` blocks imports of `skip`-marked packages; `analyze_maintainability` and `check_component_composition` guard function size, nesting depth, and cross-component Python `ImportFrom` contracts.
+- **Harness-Tax Scorecard & `autoharness salvage`**: `status` and `teardown` report `harness_tax` (wall-clock, CLI calls/errors, memoized runs, est. prompt tokens); `cmd_init` isolates `.autoharness/tasks/<id>/scratch/`, and `autoharness salvage [--force]` safely recovers interrupted tasks and extracts hindsight lessons.
+
 ## Security in short
 
 - Only what passed the trust check, or what the user said "yes" to, is installed.

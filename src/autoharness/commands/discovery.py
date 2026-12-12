@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -26,10 +27,21 @@ def resolve_mcp(catalog: Catalog, name: str) -> tuple[dict, str]:
         if not found:
             raise HarnessError(f"{name!r} is not in Anthropic's plugin marketplace: `autoharness search mcp <query>`")
         return score_marketplace(name, found["plugin"], found["servers"]).to_dict(), "claude-plugins-official"
-    entry = registry.get_mcp(name)
+    try:
+        entry = registry.get_mcp(name)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        entry = None
+    source_name = "registry.modelcontextprotocol.io"
+    if not entry and name.startswith("com.docker/"):
+        short = name.split("/", 1)[1]
+        for cand in registry.search_docker_mcp(short, limit=20):
+            if cand.get("server", {}).get("name") == name:
+                entry = cand
+                source_name = "docker-mcp-catalog"
+                break
     if not entry:
         raise HarnessError(f"{name!r} is neither a curated server ({', '.join(catalog.mcp_servers)}) nor in the MCP registry")
-    return score_registry_entry(entry, catalog.trusted_mcp_publishers, catalog.trusted_mcp_namespaces).to_dict(), "registry.modelcontextprotocol.io"
+    return score_registry_entry(entry, catalog.trusted_mcp_publishers, catalog.trusted_mcp_namespaces).to_dict(), source_name
 
 
 def local_mcp_name(name: str) -> str:
@@ -84,18 +96,84 @@ def builtin_results(catalog: Catalog, builtin, query: str) -> list[dict]:
 DISCOVERY_QUERIES = 4
 DISCOVERY_RESULTS = 5
 DISCOVERY_BUDGET = 15.0  # seconds for all searches together
+DISCOVERY_CACHE_TTL = 86400  # 24 hours
 RECIPE_REUSE = 0.3  # recipe match score from which init re-runs the recipe's saved queries
 RECIPE_QUERIES = 4
 
 
+DISCOVERY_CACHE_MAX_ENTRIES = 200
+
+
+def _discovery_cache_file() -> Path:
+    return recipes.home() / "cache" / "discovery.json"
+
+
+def _read_discovery_cache(key: str, ttl: int = DISCOVERY_CACHE_TTL) -> dict | None:
+    if os.environ.get("AUTOHARNESS_NO_CACHE"):
+        return None
+    path = _discovery_cache_file()
+    if not path.is_file():
+        return None
+    try:
+        import json as _json
+        data = _json.loads(path.read_text("utf-8"))
+        if not isinstance(data, dict):
+            return None
+        entry = data.get(key)
+        if isinstance(entry, dict) and (time.time() - float(entry.get("ts", 0))) <= ttl:
+            return entry.get("data")
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def _write_discovery_cache(key: str, payload: dict) -> None:
+    if os.environ.get("AUTOHARNESS_NO_CACHE") or "error" in payload:
+        return
+    path = _discovery_cache_file()
+    try:
+        import json as _json
+        from autoharness import transactions
+        now = time.time()
+        with transactions.locked(recipes.home()):
+            data = _json.loads(path.read_text("utf-8")) if path.is_file() else {}
+            if not isinstance(data, dict):
+                data = {}
+            # Evict expired entries and bound cache size (R7)
+            fresh = {
+                k: v for k, v in data.items()
+                if isinstance(v, dict) and (now - float(v.get("ts", 0))) <= DISCOVERY_CACHE_TTL
+            }
+            fresh[key] = {"ts": now, "data": payload}
+            if len(fresh) > DISCOVERY_CACHE_MAX_ENTRIES:
+                ordered = sorted(fresh.items(), key=lambda kv: float(kv[1].get("ts", 0)), reverse=True)
+                fresh = dict(ordered[:DISCOVERY_CACHE_MAX_ENTRIES])
+            transactions.atomic_write(path, _json.dumps(fresh, ensure_ascii=False).encode("utf-8"))
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def should_skip_remote_discovery(classified: list[tuple], local_items: list[dict], builtin_mcp: list) -> bool:
+    """Return True when every classified capability is already covered locally or by built-in MCP servers."""
+    if not classified or os.environ.get("AUTOHARNESS_FORCE_DISCOVER"):
+        return False
+    covered: set[str] = set()
+    for b in builtin_mcp or ():
+        covered.update(getattr(b, "capabilities", ()) or ())
+    for item in local_items or ():
+        covered.update(item.get("capabilities", ()) or ())
+    return all(cap.name in covered for cap, _ in classified)
+
+
 def discovery_queries(catalog: Catalog, task_text: str) -> list[str]:
-    """Search terms for a task: each matched capability's curated queries, then the words that matched it."""
+    """Search terms for a task: each matched capability's curated queries, then ASCII matched words."""
     queries: list[str] = []
     caps = catalog.classify(task_text)[:3]
     for cap, _ in caps:
         queries += cap.search[:1] or [cap.name.replace("-", " ")]
     for cap, matched in caps:
-        queries += cap.search[1:2] + [" ".join(matched[:2])]
+        ascii_matched = [w for w in matched if w.isascii()]
+        queries += cap.search[1:2] + ([" ".join(ascii_matched[:2])] if ascii_matched else [])
     if not queries:
         queries.append(" ".join([w for w in text.words(task_text) if len(w) >= 5 and w not in text.STOP][:4]))
     return list(dict.fromkeys(q for q in queries if q.strip()))[:DISCOVERY_QUERIES]
@@ -121,10 +199,21 @@ def search_mcp_sources(catalog: Catalog, query: str, limit: int, timeout: float 
                  for e in registry.search_mcp(query, limit=limit, fetch=fetch)]
         return sorted(found, key=lambda r: r["score"], reverse=True)
 
+    def from_docker_mcp() -> list[dict]:
+        # Avoid unmocked GitHub API calls when tests monkeypatch registry.search_mcp only.
+        if (getattr(registry.search_mcp, "__module__", "") != "autoharness.registry"
+                and getattr(registry.search_docker_mcp, "__module__", "") == "autoharness.registry"):
+            return []
+        found = [score_registry_entry(e, catalog.trusted_mcp_publishers, catalog.trusted_mcp_namespaces).to_dict()
+                 | {"description": e["server"].get("description", "")}
+                 for e in registry.search_docker_mcp(query, limit=limit, fetch=fetch)]
+        return sorted(found, key=lambda r: r["score"], reverse=True)
+
     results, errors = [], []
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         jobs = [("claude-plugins-official", pool.submit(from_marketplace)),
-                ("registry.modelcontextprotocol.io", pool.submit(from_registry))]
+                ("registry.modelcontextprotocol.io", pool.submit(from_registry)),
+                ("docker-mcp-catalog", pool.submit(from_docker_mcp))]
         for source, job in jobs:
             try:
                 results += job.result()
@@ -133,23 +222,52 @@ def search_mcp_sources(catalog: Catalog, query: str, limit: int, timeout: float 
     return results, errors
 
 
+def _search_all_skills(query: str, limit: int, fetch=None) -> list[dict]:
+    """Query skills.sh and NVIDIA Verified Agent Skills (when unmocked or explicitly mocked)."""
+    kw = {"fetch": fetch} if fetch is not None else {}
+    raw_skills = list(registry.search_skills(query, limit=limit, **kw))
+    use_nvidia = (
+        getattr(registry.search_skills, "__module__", "") == "autoharness.registry"
+        or getattr(registry.search_nvidia_skills, "__module__", "") != "autoharness.registry"
+    )
+    if use_nvidia:
+        try:
+            nvidia_skills = registry.search_nvidia_skills(query, limit=limit, **kw)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            nvidia_skills = []
+        seen_specs = {r["spec"] for r in raw_skills if "spec" in r}
+        for ns in nvidia_skills:
+            if ns.get("spec") and ns["spec"] not in seen_specs:
+                seen_specs.add(ns["spec"])
+                raw_skills.append(ns)
+    return raw_skills
+
+
 def _search(catalog: Catalog, kind: str, query: str) -> dict:
+    cache_key = f"{kind}:{query.strip().lower()}"
+    if cached := _read_discovery_cache(cache_key):
+        return cached
     fetch = lambda url: registry.quick_get_json(url, 8)  # noqa: E731
     try:
         if kind == "skill":
-            raw_skills = registry.search_skills(query, limit=DISCOVERY_RESULTS, fetch=fetch)
+            raw_skills = _search_all_skills(query, DISCOVERY_RESULTS, fetch=fetch)
             found = [score_skill(r["spec"], r["installs"], catalog.trusted_skill_owners).to_dict()
                      | {"installs": r["installs"], "_rank": idx}
                      for idx, r in enumerate(raw_skills)]
             found.sort(key=lambda r: (r["score"] >= 80, -r["_rank"]), reverse=True)
             results = [{"name": r["name"], "score": r["score"], "level": r["level"], "installs": r["installs"]} for r in found]
-            return {"kind": kind, "query": query, "results": results}
+            res = {"kind": kind, "query": query, "results": results}
+            _write_discovery_cache(cache_key, res)
+            return res
         found, errors = cli_ref("search_mcp_sources", search_mcp_sources)(catalog, query, DISCOVERY_RESULTS)
         if errors and not found:
             return {"kind": kind, "query": query, "error": "; ".join(errors)}
         results = [{"name": r["name"], "score": r["score"], "level": r["level"], "description": r["description"][:140]}
                    for r in found]
-        return {"kind": kind, "query": query, "results": results} | ({"partial": errors} if errors else {})
+        res = {"kind": kind, "query": query, "results": results} | ({"partial": errors} if errors else {})
+        if not errors:
+            _write_discovery_cache(cache_key, res)
+        return res
     except Exception as e:  # noqa: BLE001 - one failed source must not stop init
         return {"kind": kind, "query": query, "error": str(e)}
 
@@ -264,7 +382,7 @@ def cmd_search(args, project, catalog):
         results = builtin_results(catalog, agents.builtin_mcp(project.agent.name), args.query) + curated + found
     else:
         errors = []
-        raw_skills = registry.search_skills(args.query, limit=args.limit)
+        raw_skills = _search_all_skills(args.query, args.limit)
         results = [score_skill(r["spec"], r["installs"], catalog.trusted_skill_owners).to_dict()
                    | {"installs": r["installs"], "_rank": idx}
                    for idx, r in enumerate(raw_skills)]

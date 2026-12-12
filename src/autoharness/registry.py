@@ -14,6 +14,8 @@ from typing import Callable
 
 MCP_REGISTRY = "https://registry.modelcontextprotocol.io/v0/servers"
 SKILLS_SEARCH = "https://skills.sh/api/search"
+NVIDIA_SKILLS_TREE = "https://api.github.com/repos/NVIDIA/skills/git/trees/main?recursive=1"
+DOCKER_MCP_SERVERS = "https://api.github.com/repos/docker/mcp-registry/contents/servers"
 # Anthropic's curated plugin marketplace for Claude Code: one file, fast, and many plugins bring an MCP server
 MARKETPLACE_REPO = "anthropics/claude-plugins-official"
 MARKETPLACE = f"https://raw.githubusercontent.com/{MARKETPLACE_REPO}/main/.claude-plugin/marketplace.json"
@@ -181,3 +183,70 @@ def search_skills(query: str, limit: int = 10, fetch: Fetcher = http_get_json) -
             "installs": s.get("installs", 0),
         })
     return results
+
+
+def search_nvidia_skills(query: str, limit: int = 10, fetch: Fetcher = http_get_json) -> list[dict]:
+    """Search NVIDIA Verified Agent Skills (`NVIDIA/skills`) by query tokens."""
+    words = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) >= 2]
+    if not words:
+        return []
+    data = fetch(NVIDIA_SKILLS_TREE)
+    tree = data.get("tree", []) if isinstance(data, dict) else []
+    ranked: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for entry in tree:
+        if not isinstance(entry, dict):
+            continue
+        path = str(entry.get("path", ""))
+        if not path.endswith("/SKILL.md"):
+            continue
+        parts = path.split("/")
+        skill_name = parts[-2] if len(parts) >= 2 else ""
+        if not skill_name or skill_name in seen:
+            continue
+        hay = f"{skill_name} {path}".lower()
+        hits = sum(1 for w in words if w in hay)
+        if hits:
+            seen.add(skill_name)
+            ranked.append((hits, skill_name))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    return [
+        {
+            "spec": f"nvidia/skills@{name}",
+            "name": name,
+            "source": "nvidia/skills",
+            "installs": 1000,
+        }
+        for _, name in ranked[:limit]
+    ]
+
+
+def search_docker_mcp(query: str, limit: int = 10, fetch: Fetcher = http_get_json) -> list[dict]:
+    """Search Docker MCP Catalog (`docker/mcp-registry`) and emit registry-shaped entries."""
+    words = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) >= 2]
+    if not words:
+        return []
+    data = fetch(DOCKER_MCP_SERVERS)
+    if not isinstance(data, list):
+        return []
+    ranked: list[tuple[int, str]] = []
+    for item in data:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        name = str(item["name"])
+        hay = name.lower()
+        hits = sum(1 for w in words if w in hay)
+        if hits:
+            ranked.append((hits, name))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    return [
+        {
+            "server": {
+                "name": f"com.docker/{name}",
+                "description": f"Docker MCP Catalog isolated container server: {name}",
+                "repository": {"url": "https://github.com/docker/mcp-registry", "source": "github"},
+                "packages": [{"registryType": "oci", "identifier": f"mcp/{name}"}],
+            }
+        }
+        for _, name in ranked[:limit]
+    ]

@@ -497,6 +497,7 @@ def add_diff(task: Task, root: Path, base: str = "HEAD", note: str = "") -> dict
     # Scan for anti-shims in changed python files
     from autoharness import codemap
     shims: list[dict] = []
+    maint: list[dict] = []
     own = ":(exclude).autoharness"
     diff_paths = set(p for p in _git(root, "diff", "--relative", "--name-only", "-z", base_sha, "--", ".", own)
                     .decode("utf-8", "replace").split("\0") if p)
@@ -506,6 +507,8 @@ def add_diff(task: Task, root: Path, base: str = "HEAD", note: str = "") -> dict
             f_abs = root / p_str
             if f_abs.is_file():
                 shims.extend(codemap.detect_anti_shims(f_abs))
+                if not (f_abs.name.startswith("test_") or f_abs.name.endswith("_test.py")):
+                    maint.extend(codemap.analyze_maintainability(f_abs))
 
     residue = analyze_diff_residue(patch)
 
@@ -518,6 +521,8 @@ def add_diff(task: Task, root: Path, base: str = "HEAD", note: str = "") -> dict
     if shims:
         extra_data["anti_shims"] = shims
         extra_data["anti_shims_count"] = len(shims)
+    if maint:
+        extra_data["maintainability_warnings"] = maint
     if residue["residue_count"] > 0:
         extra_data["diff_residue"] = residue["findings"]
         extra_data["diff_residue_count"] = residue["residue_count"]
@@ -763,7 +768,20 @@ def review(task: Task, diff: str, worst: str, by: str, settled: list[str] | None
                                                        if item["worst"] in BLOCKING else (1, item["top"], ""))
         if matched:
             item["matched_previous"] = matched
-        if item["repeats"] >= LOOP_ROUNDS:
+        prev_critics = [r for r in reviews if r.get("by") == "critic"]
+        prev_c = prev_critics[-1] if prev_critics else None
+        cur_met = sum(1 for v in (item.get("coverage") or {}).values() if v == "met")
+        prev_met = sum(1 for v in ((prev_c or {}).get("coverage") or {}).values() if v == "met")
+        zero_gain_early_pivot = (
+            item["worst"] in BLOCKING
+            and prev_c is not None
+            and prev_c.get("worst") in BLOCKING
+            and bool(item.get("coverage"))
+            and bool(prev_c.get("coverage"))
+            and cur_met <= prev_met
+            and item["repeats"] >= 2
+        )
+        if item["repeats"] >= LOOP_ROUNDS or zero_gain_early_pivot:
             part = item["recurring"]
             item["tried"] = len(tried_approaches(task, part))
             item["arbitrated"] = len(arbitrations(task, part))
@@ -773,6 +791,12 @@ def review(task: Task, diff: str, worst: str, by: str, settled: list[str] | None
             backwards = item.get("compared", {}).get("closer") == "earlier"
             if item["tried"] < MAX_APPROACHES and not backwards:
                 item["needs_approach"] = part
+                if zero_gain_early_pivot and item["repeats"] < LOOP_ROUNDS:
+                    item["early_pivot_reason"] = "zero_coverage_gain"
+                tabu = list(task.info().get("tabu_approaches", []))
+                if not any(t.get("part") == part and t.get("top") == item["top"] for t in tabu):
+                    tabu.append({"part": part, "top": item["top"], "round": item["round"]})
+                    task._update_info(tabu_approaches=tabu[-12:])
             elif item["arbitrated"] <= MAX_ARBITRATIONS:
                 item["needs_arbiter"] = part
                 item["final_arbiter"] = item["arbitrated"] == MAX_ARBITRATIONS
@@ -1198,6 +1222,139 @@ def latest_round(task: Task) -> list[dict]:
     return _one_view(results, seen) if seen else results[-1:]
 
 
+def latest_by_slot(items: list[dict], kind: str) -> tuple[list[dict], int]:
+    """Keep only the newest evidence entry per `(for_item, source_name)` slot and count omitted drafts."""
+    matched = [e for e in items if e.get("kind") == kind]
+    if not matched:
+        return [], 0
+    latest_map: dict[tuple[str, str], dict] = {}
+    for e in matched:
+        src_key = str(e.get("source") or e.get("file") or "").replace("\\", "/")
+        slot = (str(e.get("for") or ""), src_key)
+        latest_map[slot] = e
+    kept = list(latest_map.values())
+    return kept, len(matched) - len(kept)
+
+
+def summarize_stencil_for_critic(stencil_entry: dict, check_result: dict | None = None, max_lines: int = 35) -> str:
+    """Build a compact structural digest of a stencil JSON for critic prompts instead of dumping raw files."""
+    path = Path(str(stencil_entry.get("file") or ""))
+    lines = [f"- Stencil #{stencil_entry.get('n', '?')} ({path.name})"]
+    if path.is_file():
+        try:
+            raw = path.read_text("utf-8", errors="replace")
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                mode = data.get("mode") or data.get("kind") or "structural"
+                lines.append(f"  mode: {mode}; size: {len(raw)} bytes")
+                if "dimensions" in data:
+                    lines.append(f"  dimensions: {data['dimensions']} ({data.get('aspect_ratio', '')})")
+                for key in ("contours", "landmarks", "required", "functions", "classes", "headings"):
+                    val = data.get(key)
+                    if isinstance(val, (list, dict)):
+                        lines.append(f"  {key}: {len(val)} entries")
+        except (OSError, ValueError):
+            lines.append("  (unreadable stencil metadata)")
+    if check_result:
+        conforms = check_result.get("conforms")
+        status = "PASS" if conforms is True else "FAIL" if conforms is False else "UNKNOWN"
+        lines.append(f"  stencil_check: {status}" + (f" — {check_result.get('error', '')}" if check_result.get("error") else ""))
+    return "\n".join(lines[:max_lines])
+
+
+def check_component_composition(task: Task) -> dict[str, Any]:
+    """Verify AST interface composition contracts across isolated Python components."""
+    comps, _ = latest_by_slot(task.info().get("evidence", []), "component")
+    py_paths: list[Path] = []
+    for e in comps:
+        src = Path(str(e.get("source") or e.get("file") or ""))
+        if src.suffix.lower() == ".py" and src.is_file():
+            py_paths.append(src)
+    if len(py_paths) < 2:
+        return {"checked": False, "components_count": len(py_paths), "mismatches": []}
+
+    exports: dict[str, set[str]] = {}
+    trees: dict[str, ast.AST] = {}
+    for p in py_paths:
+        try:
+            tree = ast.parse(p.read_text("utf-8", errors="replace"), filename=str(p))
+        except (OSError, SyntaxError):
+            continue
+        trees[p.stem] = tree
+        defs: set[str] = set()
+        for node in getattr(tree, "body", []):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defs.add(node.name)
+            elif isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        defs.add(t.id)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                defs.add(node.target.id)
+        exports[p.stem] = defs
+
+    mismatches: list[str] = []
+    for stem, tree in trees.items():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                target_mod = node.module.split(".")[-1]
+                if target_mod in exports and target_mod != stem:
+                    for alias in node.names:
+                        if alias.name != "*" and alias.name not in exports[target_mod]:
+                            mismatches.append(
+                                f"{stem}.py imports `{alias.name}` from `{target_mod}`, which does not define it"
+                            )
+    return {"checked": True, "components_count": len(py_paths), "mismatches": mismatches}
+
+
+def verify_brief_code_consistency(task: Task) -> list[str]:
+    """Tier-0 AST gate: detect when changed Python files import a package explicitly marked `skip` in brief."""
+    info = task.info()
+    brief = info.get("brief", {})
+    candidates_raw = str(brief.get("candidates") or "")
+    if not candidates_raw:
+        return []
+    skipped: set[str] = set()
+    for part in candidates_raw.split(";"):
+        m = re.match(r"\s*([A-Za-z0-9_./@-]+)\s*:\s*skip\b", part.strip(), re.IGNORECASE)
+        if m:
+            pkg = m.group(1).split("/")[-1].split("@")[-1].replace("-", "_").lower()
+            if len(pkg) >= 3:
+                skipped.add(pkg)
+    if not skipped:
+        return []
+    result = latest(task, "result")
+    if not result or "tree_state" not in result:
+        return []
+    try:
+        patch = Path(result["file"]).read_bytes()
+    except OSError:
+        return []
+    root = task.project.root
+    py_files = [p for p in (diff_paths(patch) + result.get("untracked", [])) if p.endswith(".py")]
+    contradictions: list[str] = []
+    for rel in py_files:
+        fpath = root / rel
+        if not fpath.is_file():
+            continue
+        try:
+            tree = ast.parse(fpath.read_text("utf-8", errors="replace"), filename=str(fpath))
+        except (OSError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            mods: list[str] = []
+            if isinstance(node, ast.Import):
+                mods = [alias.name.split(".")[0].lower() for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mods = [node.module.split(".")[0].lower()]
+            for mod in mods:
+                if mod in skipped:
+                    contradictions.append(
+                        f"{rel}:{getattr(node, 'lineno', 1)} imports `{mod}`, which was explicitly marked `skip` in brief --candidates"
+                    )
+    return contradictions
+
+
 def critic_prompt(catalog, task: Task, dispute: str = "") -> dict:
     """A self-contained prompt for a fresh reviewer that has not seen the author's reasoning."""
     from autoharness import runs  # lazy: runs imports this module
@@ -1235,23 +1392,40 @@ def critic_prompt(catalog, task: Task, dispute: str = "") -> dict:
     techniques_text = "" if not brief.get("techniques") else (
         "Declared professional implementation techniques: " + brief["techniques"] + "\n"
         "The deliverable must strictly adhere to these professional techniques. Deviations, amateur shortcuts, or superficial mockups are major differences.\n")
-    facts = [e for e in info.get("evidence", []) if e["kind"] == "facts"]
+    contradictions = verify_brief_code_consistency(task)
+    if contradictions:
+        raise HarnessError(
+            "Tier-0 brief-vs-code contradiction detected before critic: " + "; ".join(contradictions)
+            + ". Remove the skipped dependency or update the brief --candidates before requesting a critic."
+        )
+    facts, facts_omitted = latest_by_slot(info.get("evidence", []), "facts")
     facts_text = "" if not facts else (
         "Facts the author took from the reference (check a few of them against the reference yourself: a wrong "
-        "fact is a difference of its own). Check the result against each fact:\n" + listing(facts) + "\n")
-    stencils = [e for e in info.get("evidence", []) if e["kind"] == "stencil"]
+        "fact is a difference of its own). Check the result against each fact:\n" + listing(facts)
+        + (f"\n({facts_omitted} earlier facts draft(s) omitted)" if facts_omitted else "") + "\n")
+    stencils, stencils_omitted = latest_by_slot(info.get("evidence", []), "stencil")
     stencil_failures = [
         f"- evidence #{e['n']} ({Path(e['file']).name}): {e['stencil_check'].get('error', 'failed stencil check')}"
         for e in results if (e.get("stencil_check") or {}).get("conforms") is False
     ]
+    latest_stencil_check = next((e.get("stencil_check") for e in results if e.get("stencil_check")), None)
     stencils_text = "" if not stencils else (
-        "Structural stencil / skeleton extracted from reference (the architectural blueprint, schema, AST stub, "
-        "or contour framework the result must structurally conform to). Check the result against each stencil:\n"
-        + listing(stencils) + "\n"
+        "Structural stencil summary (compact structural invariants; inspect raw JSON only if stencil_check FAILED):\n"
+        + "\n".join(summarize_stencil_for_critic(s, latest_stencil_check) for s in stencils) + "\n"
+        + (f"({stencils_omitted} earlier stencil(s) omitted)\n" if stencils_omitted else "")
         + ("Automated stencil conformance check FAILED on:\n" + "\n".join(stencil_failures) + "\n" if stencil_failures else ""))
-    components = [e for e in info.get("evidence", []) if e["kind"] == "component"]
+    components, comp_omitted = latest_by_slot(info.get("evidence", []), "component")
+    comp_check = check_component_composition(task)
+    comp_mismatch_note = (
+        "\nComponent composition contract MISMATCHES:\n"
+        + "\n".join(f"- {m}" for m in comp_check["mismatches"])
+        if comp_check.get("mismatches") else ""
+    )
     components_text = "" if not components else (
-        "Components built and verified in isolation before assembly:\n" + listing(components) + "\n")
+        "Components built and verified in isolation before assembly (latest version per slot):\n"
+        + listing(components)
+        + (f"\n({comp_omitted} superseded component draft(s) omitted)" if comp_omitted else "")
+        + comp_mismatch_note + "\n")
     first_round = bool(refs and not any(r["by"] == "critic" for r in info.get("reviews", [])))
     if first_round:
         facts_text += ("This is the first critic round: judge the layout, proportions and main structure against "
@@ -1355,6 +1529,13 @@ Judge these parts first, in their close-ups: is each still wrong, and if so, how
 Name what would fix it at the target fidelity. Then look at the whole again: if fixing these parts made
 the whole worse, that is a difference of its own. Then give your full list as below.
 """
+    tabu_list = info.get("tabu_approaches") or []
+    if tabu_list:
+        focused += (
+            "\nTabu Approaches (previously failed without progress — do not repeat):\n"
+            + "\n".join(f"- round {t.get('round', '?')}: {t.get('part', '')} ({t.get('top', '')[:100]})" for t in tabu_list[-5:])
+            + "\n"
+        )
     last_round = critics[-1]["round"] if critics else 0
     if len(info.get("reviews", [])) > 1:
         from autoharness import context_pruning
@@ -1443,6 +1624,8 @@ Devil's Advocate & Counter-Evidence Check:
 - Call out MISSING counter-evidence (what check or real-state verification was skipped or only mocked).
 - Under a heading "Fragile Assumptions", list the riskiest unverified assumptions this implementation depends on (or "none").
 """
+    # KV-Cache Prefix Pinning: keep invariant rules & brief contract in the static prefix,
+    # and place dynamic per-round artifacts/runs/previous-reviews at the end.
     prompt = f"""You are an independent critic. You did not make this work and owe its author nothing.
 
 Task given to the author:
@@ -1453,23 +1636,9 @@ Quality bar: {brief.get("goal", "(not recorded)")}
 
 Target fidelity: {fidelity}. Judge at that level: detail beyond it ({beyond}) is at most minor.
 {craft}
-Open and study these files yourself:
-Reference:
-{ref_lines}
-{facts_text}{stencils_text}First check the reference itself: is it the original the task names (as published, or as it really is),
-or someone's version of it (fan art, a remake, a mockup, an example), or a different subject? A page that only
-shows it among other things (search results, a gallery, a collage, thumbnails, a snippet) is not the original
-either: the thing itself is open, whole and at its own size. If it is not
-the original, or it does not show what the task describes, say so as your first difference, a blocker:
-work matched to the wrong reference fails the task however close it is.
-{components_text}Result to judge{whole}:
-{listing(results)}
-{LABELS}
-The files that make the result (source, markup, code) are in the project directory: {task.project.root}
-Check the user's constraints there as well, not only in what the result shows.
 {DATA_NOT_INSTRUCTIONS}
 {UNVERIFIED}
-{interface}{checklist}{expected}{disputed}{focused}{limited}
+{interface}{checklist}{expected}{limited}
 {COMMIT_BEFORE_CRITIQUE}
 List the most important differences between the result and the reference / quality bar,
 most important first, at most 8, numbered 1., 2., ... with each point's tags on the same line. Look in particular at: {focus}.
@@ -1484,7 +1653,22 @@ Tag each one:
 {see}
 Give each difference the severity it has, without praise: the task may end once the worst fixable one is
 minor. Do not suggest changing the constraints.
-{devils_advocate}{coverage}{action_attribution}{previous}{comparison}{ACCEPT_ASK}
+{devils_advocate}{coverage}{action_attribution}
+Open and study these files yourself:
+Reference:
+{ref_lines}
+{facts_text}{stencils_text}First check the reference itself: is it the original the task names (as published, or as it really is),
+or someone's version of it (fan art, a remake, a mockup, an example), or a different subject? A page that only
+shows it among other things (search results, a gallery, a collage, thumbnails, a snippet) is not the original
+either: the thing itself is open, whole and at its own size. If it is not
+the original, or it does not show what the task describes, say so as your first difference, a blocker:
+work matched to the wrong reference fails the task however close it is.
+{components_text}Result to judge{whole}:
+{listing(results)}
+{LABELS}
+The files that make the result (source, markup, code) are in the project directory: {task.project.root}
+Check the user's constraints there as well, not only in what the result shows.
+{disputed}{focused}{previous}{comparison}{ACCEPT_ASK}
 End with exactly one line naming the worst severity among the FIXABLE differences:
 VERDICT: blocker | major | minor | none"""
     qa_handoff = reviewers.build_qa_handoff_packet(

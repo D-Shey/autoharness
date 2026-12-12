@@ -36,6 +36,7 @@ from autoharness.commands.lifecycle import (
     VERIFY_KINDS as VERIFY_KINDS,
     cmd_init as cmd_init,
     cmd_mode as cmd_mode,
+    cmd_salvage as cmd_salvage,
     cmd_teardown as cmd_teardown,
     cmd_verify as cmd_verify,
     discover as discover,
@@ -234,9 +235,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--evidence")
     s.add_argument("--name", help="for run: a short name for the check (default: the command's first word)")
     s.add_argument("--for", dest="purpose", metavar="ITEM",
-                   help=f"for run: the brief item it checks (B1, P1, ...) or `{runs.PRESERVE}` for the regression check")
+                   help=f"for run: brief item(s) comma-separated (B1,B2, ...) or `{runs.PRESERVE}` for the regression check")
     s.add_argument("--timeout", type=float, default=runs.DEFAULT_TIMEOUT, help="for run: seconds allowed")
     s.add_argument("--no-redact", action="store_true", help="do not redact sensitive tokens and credentials from run logs")
+    s.add_argument("--no-cache", action="store_true", help="for run: bypass content-addressed run memoization")
     s = sub.add_parser("need", help="record a capability gap and get curated candidates")
     s.add_argument("capability")
     s.add_argument("--reason")
@@ -379,20 +381,22 @@ def build_parser() -> argparse.ArgumentParser:
                        ("--constraints", "the user's constraints, verbatim"),
                        ("--verify", "how the result will be checked, and against what"),
                        ("--candidates", "each discovered skill/MCP worth considering: take or skip, and why")]:
-        s.add_argument(flag, required=flag != "--verify", help=what)
+        s.add_argument(flag, required=False, default=None, help=what)
+    s.add_argument("--patch", action="store_true",
+                   help="merge provided fields with saved brief.draft.json from a prior failed brief attempt")
     s.add_argument("--fidelity", help="the level to judge the result at, e.g. `stylised poster, not photographic`")
-    s.add_argument("--components", default="",
+    s.add_argument("--components", default=None,
                    help="decompose into 2-4 primary isolated components: `<name>: <what it does / how to verify alone>; ...` or `none: <why>`")
-    s.add_argument("--techniques", default="",
+    s.add_argument("--techniques", default=None,
                    help="formal implementation & quality techniques required for this domain (e.g. `[clean-arch, idempotency]` or `technique-name: <rule>; ...`)")
     s.add_argument("--review", choices=list(evidence.REVIEWS),
                    help="require an independent critic for this task even if its capabilities do not; pair: "
                         "each round also a code-quality reviewer, both run again after every fix")
     s.add_argument("--preserve", help="existing behaviour that must keep working; teardown then requires a passing "
                                       f"`verify run ... --for {runs.PRESERVE}` on the final code")
-    s.add_argument("--bounds", default="",
+    s.add_argument("--bounds", default=None,
                    help="bounded autonomy rules: `allowed_paths=src/,tests/; max_tokens=50000; escalate_on=delete,push`")
-    s.add_argument("--assumptions", default="",
+    s.add_argument("--assumptions", default=None,
                    help="semicolon-separated fragile assumptions to track for delayed postmortem")
     s.add_argument("--verify-template", choices=["browser", "api", "api-client", "logs", "database"],
                    help="use a built-in verification guide instead of --verify")
@@ -520,12 +524,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("paths", nargs="*", help="file paths to snapshot")
     s.add_argument("--id", default="", help="snapshot id to restore")
     s.add_argument("--label", default="", help="optional label for snapshot")
+    s = sub.add_parser("salvage", help="Safely close a stale/interrupted active task and extract hindsight lessons")
+    s.add_argument("task_id", nargs="?", help="task id to salvage (default: active task)")
+    s.add_argument("--force", action="store_true", help="salvage even if task is not yet stale")
     return p
 
 
 COMMANDS = {"plan": cmd_plan, "init": cmd_init, "mode": cmd_mode, "eval": cmd_eval, "decision": cmd_decision, "followup": cmd_followup, "journal": cmd_journal, "lesson": cmd_lesson, "ruling": cmd_ruling, "audit": cmd_audit, "verify": cmd_verify, "need": cmd_need, "search": cmd_search, "inspect": cmd_inspect, "vet": cmd_vet,
             "add": cmd_add, "remove": cmd_remove, "prune": cmd_prune, "status": cmd_status,
-            "teardown": cmd_teardown, "config": cmd_config, "skill": cmd_skill, "gateway": cmd_gateway,
+            "teardown": cmd_teardown, "salvage": cmd_salvage, "config": cmd_config, "skill": cmd_skill, "gateway": cmd_gateway,
             "recipe": cmd_recipe, "install-skill": cmd_install_skill, "agents": cmd_agents,
             "hook": cmd_hook, "install-hook": cmd_install_hook, "waive": cmd_waive, "brief": cmd_brief,
             "evidence": cmd_evidence, "review": cmd_review, "critic": cmd_critic, "approach": cmd_approach,

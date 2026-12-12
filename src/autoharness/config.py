@@ -23,8 +23,14 @@ from autoharness.env import HarnessError, ensure_state_dir
 from autoharness.recipes import home
 
 # first value is the default; None takes free text and defaults to ""
-SETTINGS: dict[str, tuple[str, ...] | None] = {"teardown": ("keep", "remove"), "allowed_hosts": None,
-                                               "min_mode": ("any", "full", "reviewed"), "journal": None}
+SETTINGS: dict[str, tuple[str, ...] | None] = {
+    "teardown": ("keep", "remove"),
+    "allowed_hosts": None,
+    "min_mode": ("any", "full", "reviewed"),
+    "journal": None,
+    "fast_reviewer_model": None,
+    "frontier_reviewer_model": None,
+}
 
 
 def global_path() -> Path:
