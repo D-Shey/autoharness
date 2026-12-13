@@ -315,7 +315,13 @@ def _is_autoharness_call(tool: str, tool_input: dict) -> bool:
     *prefix, last = commands
     while tool == "Bash" and last and ENV_PREFIX.match(last[0]):
         last = last[1:]
-    if all(_reads_only(c) or (len(c) == 2 and c[0] == "cd") for c in commands) and any(_reads_only(c) for c in commands):
+    norm_cmds = []
+    for c in commands:
+        cur = list(c)
+        while tool == "Bash" and cur and ENV_PREFIX.match(cur[0]):
+            cur = cur[1:]
+        norm_cmds.append(cur)
+    if all(_reads_only(c) or (len(c) == 2 and c[0] == "cd") for c in norm_cmds) and any(_reads_only(c) for c in norm_cmds):
         return True
     return (all(len(c) == 2 and c[0] == "cd" for c in prefix)
             and (last[:1] == ["autoharness"] or _looks_up_autoharness(last) or _is_openspec_command(last)))
@@ -323,40 +329,61 @@ def _is_autoharness_call(tool: str, tool_input: dict) -> bool:
 
 READERS = {"ls", "dir", "pwd", "tree", "cat", "head", "tail", "type", "nl", "wc", "file", "stat",
            "rg", "grep", "egrep", "fgrep", "findstr", "select-string", "sls",
-           "which", "where", "where.exe", "readlink", "realpath", "basename", "dirname", "sort", "uniq", "cut",
+           "which", "where", "where.exe", "readlink", "realpath", "basename", "dirname", "cut",
            "get-childitem", "gci", "get-location", "get-content", "gc", "get-item", "test-path", "resolve-path",
            "get-process", "gps", "ps", "tasklist", "get-ciminstance", "gcim", "get-wmiobject", "gwmi",
            "pgrep", "uptime", "free", "df"}
 GIT_READERS = {"status", "log", "diff", "show", "ls-files", "branch", "remote", "rev-parse", "reflog", "grep", "describe"}
-_GIT_BRANCH_MUTATORS = {"-d", "-D", "-m", "-M", "-f", "--delete", "--move", "--force", "-c", "-C", "--copy"}
-_FIND_UNSAFE_FLAGS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"}
+_GIT_BRANCH_SAFE_FLAGS = {"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list", "--show-current"}
+_FIND_UNSAFE_PREFIXES = ("-exec", "-ok", "-delete", "-fprint", "-fls")
 CLEANUP_COMMANDS = {"taskkill", "taskkill.exe", "stop-process", "spps", "kill", "pkill"}
 
 
 def _reads_only(words: list[str]) -> bool:
     """A listing, search, or reading of files/processes (`ls`, `rg`, `grep`, `Get-ChildItem`, `cat`,
-    `git status`): inspection stays open before the brief, and these only read. Redirection and chaining never
-    reach here (`_plain_commands` refuses them)."""
+    `git status`): inspection stays open before the brief, and these only read. Redirection and mutating
+    flags/subcommands (`--output`, `--pre`, `git branch <name>`, `git reflog expire`) are refused."""
     if not words:
         return False
     head = Path(words[0]).name.lower()
+    if head == "rg":
+        return not any(w == "--pre" or w.startswith("--pre=") for w in words[1:])
     if head in READERS:
         return True
     if head == "find":
-        return not any(w.lower() in _FIND_UNSAFE_FLAGS for w in words[1:])
-    if head == "sed":
-        args_low = [w.lower() for w in words[1:]]
-        return "-n" in args_low and not any(a == "-i" or a.startswith(("-i", "--in-place")) for a in args_low)
+        return not any(w.lower().startswith(_FIND_UNSAFE_PREFIXES) for w in words[1:])
     if head == "git" and len(words) > 1:
         sub = words[1].lower()
         if sub not in GIT_READERS:
             return False
-        if sub == "branch" and any(w in _GIT_BRANCH_MUTATORS for w in words[2:]):
+        args = words[2:]
+        if any(a == "--output" or a.startswith("--output=") for a in args):
             return False
-        if sub == "remote" and len(words) > 2 and words[2].lower() in {"add", "remove", "rm", "rename", "set-url", "prune"}:
+        if sub == "branch":
+            return all(a in _GIT_BRANCH_SAFE_FLAGS for a in args)
+        if sub == "reflog":
+            return not args or args[0].lower() in {"show", "exists"}
+        if sub == "remote" and args and args[0].lower() in {"add", "remove", "rm", "rename", "set-url", "prune"}:
             return False
         return True
     return False
+
+
+def _is_readonly_shell_call(tool: str, tool_input: dict) -> bool:
+    """Return True if a Bash/PowerShell tool call consists solely of safe read-only commands."""
+    if tool not in ("Bash", "PowerShell") or not isinstance(tool_input, dict):
+        return False
+    command = TRAILING_OUTPUT.sub("", _without_stdin(tool, str(tool_input.get("command", "")).strip()))
+    commands = _plain_commands(command, bash=tool == "Bash")
+    if not commands:
+        return False
+    norm_cmds = []
+    for c in commands:
+        cur = list(c)
+        while tool == "Bash" and cur and ENV_PREFIX.match(cur[0]):
+            cur = cur[1:]
+        norm_cmds.append(cur)
+    return all(_reads_only(c) or (len(c) == 2 and c[0] == "cd") for c in norm_cmds) and any(_reads_only(c) for c in norm_cmds)
 
 
 def _is_recovery_call(tool: str, tool_input: dict) -> bool:
@@ -1041,6 +1068,8 @@ def _hook_pre_tool(data, project, sid, state, active, saved_state, task_info, fo
             and (edit_reason := _unchecked_edits(sid, active, task_info))):
         return _deny(edit_reason)
     if state == "pending" and GATED_TOOLS.match(tool):
+        if not foreign and _is_readonly_shell_call(tool, tool_input):
+            return 0
         if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
             paths = [Path(v) for v in _path_values(tool_input)]
             if paths and all(_is_args_file(p) or _is_openspec_file(p) for p in paths):

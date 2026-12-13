@@ -74,9 +74,16 @@ def test_codex_hook_supports_thread_id_and_pretool_gate(tmp_path: Path, monkeypa
     for blocked_cmd in (
         "echo hello",
         "rg foo > out.txt",
+        "rg --pre=rm foo",
         "find . -delete",
-        "sed -i 's/a/b/' a.py",
+        "find . -fprint0 out.txt",
+        "sed -n '1w out.txt' README.md",
+        "sort -o out.txt README.md",
+        "uniq README.md out.txt",
+        "git branch temp-branch",
         "git branch -D feat",
+        "git reflog expire",
+        "git diff --output=out.patch",
         "rg foo && rm bar",
     ):
         monkeypatch.setattr(
@@ -92,20 +99,23 @@ def test_codex_hook_supports_thread_id_and_pretool_gate(tmp_path: Path, monkeypa
         out_tool = json.loads(capsys.readouterr().out)
         assert out_tool["hookSpecificOutput"]["permissionDecision"] == "deny", blocked_cmd
 
-    # 3. PreToolUse Bash safe read-only inspection commands are allowed while pending
-    for allowed_cmd in (
-        "rg -n def src",
-        "nl -ba README.md | head -n 20",
-        "ls src && git status",
-        "find src -name '*.py'",
-        "sed -n '1,20p' README.md",
+    # 3. PreToolUse Bash & PowerShell safe read-only inspection commands are allowed while pending
+    for tool_name, allowed_cmd in (
+        ("Bash", "rg -n def src"),
+        ("Bash", "nl -ba README.md | head -n 20"),
+        ("Bash", "ls src && git status"),
+        ("Bash", "git branch -a"),
+        ("Bash", "find src -name '*.py'"),
+        ("PowerShell", "Get-Content README.md"),
+        ("PowerShell", "Get-ChildItem src"),
+        ("PowerShell", "Select-String -Pattern def src\\autoharness\\hooks.py"),
     ):
         monkeypatch.setattr(
             "sys.stdin",
             io.StringIO(json.dumps({
                 "hook_event_name": "PreToolUse",
                 "thread_id": "codex-thread-42",
-                "tool_name": "Bash",
+                "tool_name": tool_name,
                 "tool_input": {"command": allowed_cmd},
             })),
         )
