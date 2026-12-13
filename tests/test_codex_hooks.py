@@ -70,16 +70,55 @@ def test_codex_hook_supports_thread_id_and_pretool_gate(tmp_path: Path, monkeypa
     out_prompt = json.loads(capsys.readouterr().out)
     assert "autoharness" in out_prompt["hookSpecificOutput"]["additionalContext"]
 
-    # 2. PreToolUse Bash is denied while session is pending
+    # 2. PreToolUse Bash mutating/unsafe commands are denied while session is pending
+    for blocked_cmd in (
+        "echo hello",
+        "rg foo > out.txt",
+        "find . -delete",
+        "sed -i 's/a/b/' a.py",
+        "git branch -D feat",
+        "rg foo && rm bar",
+    ):
+        monkeypatch.setattr(
+            "sys.stdin",
+            io.StringIO(json.dumps({
+                "hook_event_name": "PreToolUse",
+                "thread_id": "codex-thread-42",
+                "tool_name": "Bash",
+                "tool_input": {"command": blocked_cmd},
+            })),
+        )
+        assert cli.main(["--project", str(tmp_path), "--agent", "codex", "hook"]) == 0
+        out_tool = json.loads(capsys.readouterr().out)
+        assert out_tool["hookSpecificOutput"]["permissionDecision"] == "deny", blocked_cmd
+
+    # 3. PreToolUse Bash safe read-only inspection commands are allowed while pending
+    for allowed_cmd in (
+        "rg -n def src",
+        "nl -ba README.md | head -n 20",
+        "ls src && git status",
+        "find src -name '*.py'",
+        "sed -n '1,20p' README.md",
+    ):
+        monkeypatch.setattr(
+            "sys.stdin",
+            io.StringIO(json.dumps({
+                "hook_event_name": "PreToolUse",
+                "thread_id": "codex-thread-42",
+                "tool_name": "Bash",
+                "tool_input": {"command": allowed_cmd},
+            })),
+        )
+        assert cli.main(["--project", str(tmp_path), "--agent", "codex", "hook"]) == 0
+        assert capsys.readouterr().out.strip() == "", allowed_cmd
+
+    # 4. Stop event with Codex thread_id completes cleanly when no task is open
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(json.dumps({
-            "hook_event_name": "PreToolUse",
+            "hook_event_name": "Stop",
             "thread_id": "codex-thread-42",
-            "tool_name": "Bash",
-            "tool_input": {"command": "echo hello"},
         })),
     )
     assert cli.main(["--project", str(tmp_path), "--agent", "codex", "hook"]) == 0
-    out_tool = json.loads(capsys.readouterr().out)
-    assert out_tool["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert capsys.readouterr().out.strip() == ""

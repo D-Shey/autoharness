@@ -315,26 +315,48 @@ def _is_autoharness_call(tool: str, tool_input: dict) -> bool:
     *prefix, last = commands
     while tool == "Bash" and last and ENV_PREFIX.match(last[0]):
         last = last[1:]
+    if all(_reads_only(c) or (len(c) == 2 and c[0] == "cd") for c in commands) and any(_reads_only(c) for c in commands):
+        return True
     return (all(len(c) == 2 and c[0] == "cd" for c in prefix)
-            and (last[:1] == ["autoharness"] or _looks_up_autoharness(last) or _reads_only(last) or _is_openspec_command(last)))
+            and (last[:1] == ["autoharness"] or _looks_up_autoharness(last) or _is_openspec_command(last)))
 
 
-READERS = {"ls", "dir", "pwd", "tree", "cat", "head", "tail", "type", "get-childitem", "gci", "get-location",
-           "get-content", "gc", "get-item", "test-path", "resolve-path",
+READERS = {"ls", "dir", "pwd", "tree", "cat", "head", "tail", "type", "nl", "wc", "file", "stat",
+           "rg", "grep", "egrep", "fgrep", "findstr", "select-string", "sls",
+           "which", "where", "where.exe", "readlink", "realpath", "basename", "dirname", "sort", "uniq", "cut",
+           "get-childitem", "gci", "get-location", "get-content", "gc", "get-item", "test-path", "resolve-path",
            "get-process", "gps", "ps", "tasklist", "get-ciminstance", "gcim", "get-wmiobject", "gwmi",
            "pgrep", "uptime", "free", "df"}
-GIT_READERS = {"status", "log", "diff", "show", "ls-files", "branch", "remote", "rev-parse", "reflog"}
+GIT_READERS = {"status", "log", "diff", "show", "ls-files", "branch", "remote", "rev-parse", "reflog", "grep", "describe"}
+_GIT_BRANCH_MUTATORS = {"-d", "-D", "-m", "-M", "-f", "--delete", "--move", "--force", "-c", "-C", "--copy"}
+_FIND_UNSAFE_FLAGS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"}
 CLEANUP_COMMANDS = {"taskkill", "taskkill.exe", "stop-process", "spps", "kill", "pkill"}
 
 
 def _reads_only(words: list[str]) -> bool:
-    """A listing or reading of files/processes (`ls`, `Get-ChildItem`, `Get-Process`, `Get-CimInstance`, `cat`,
+    """A listing, search, or reading of files/processes (`ls`, `rg`, `grep`, `Get-ChildItem`, `cat`,
     `git status`): inspection stays open before the brief, and these only read. Redirection and chaining never
     reach here (`_plain_commands` refuses them)."""
     if not words:
         return False
-    head = words[0].lower()
-    return head in READERS or (head == "git" and len(words) > 1 and words[1].lower() in GIT_READERS)
+    head = Path(words[0]).name.lower()
+    if head in READERS:
+        return True
+    if head == "find":
+        return not any(w.lower() in _FIND_UNSAFE_FLAGS for w in words[1:])
+    if head == "sed":
+        args_low = [w.lower() for w in words[1:]]
+        return "-n" in args_low and not any(a == "-i" or a.startswith(("-i", "--in-place")) for a in args_low)
+    if head == "git" and len(words) > 1:
+        sub = words[1].lower()
+        if sub not in GIT_READERS:
+            return False
+        if sub == "branch" and any(w in _GIT_BRANCH_MUTATORS for w in words[2:]):
+            return False
+        if sub == "remote" and len(words) > 2 and words[2].lower() in {"add", "remove", "rm", "rename", "set-url", "prune"}:
+            return False
+        return True
+    return False
 
 
 def _is_recovery_call(tool: str, tool_input: dict) -> bool:
