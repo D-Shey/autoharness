@@ -20,7 +20,7 @@ def _path(project: Project) -> Path:
 
 def record(project: Project, case: str, variant: str, passed: str, seconds: float | None,
            tokens: int | None = None, cost: float | None = None, task_id: str | None = None,
-           tool_calls: int | None = None) -> dict:
+           tool_calls: int | None = None, *, assessment_data: dict | None = None) -> dict:
     case = case.strip()
     if not case:
         raise HarnessError("--case must name a non-empty task shared by baseline and harness runs")
@@ -54,6 +54,8 @@ def record(project: Project, case: str, variant: str, passed: str, seconds: floa
     entry = {"case": case, "variant": variant, "passed": passed == "yes", "seconds": round(seconds, 6),
              "tokens": tokens, "cost": cost, "tool_calls": tool_calls, "task_id": task_id, "cli": cli,
              "recorded_epoch": time.time(), "assessment": "reported", **installed}
+    if assessment_data:
+        entry.update(assessment_data)
     ensure_state_dir(project.state)
     from autoharness import transactions
     with transactions.locked(project.root), _path(project).open("a", encoding="utf-8") as stream:
@@ -161,6 +163,9 @@ def compare(project: Project) -> dict:
                     (entry.get("tool_calls") is not None and not _nonnegative_number(entry["tool_calls"]))):
                     raise HarnessError(f"{path}:{number} is not a valid eval record")
                 rows.append(entry)
+    from autoharness.blind import efficiency
+    independent = efficiency(rows)
+    rows = [r for r in rows if r.get("assessment") not in ("blind", "simulation")]
     groups: dict[str, dict[str, list[dict]]] = {}
     for entry in rows:
         groups.setdefault(entry["case"], {"baseline": [], "harness": []})[entry["variant"]].append(entry)
@@ -179,7 +184,7 @@ def compare(project: Project) -> dict:
                                "cost": _average(runs, "cost"), "tool_calls": _average(runs, "tool_calls")}
         details.append(detail)
     if not details:
-        return {"status": "ok", "paired_cases": 0, "unpaired_cases": unpaired,
+        return {"status": "ok", "independent": independent, "paired_cases": 0, "unpaired_cases": unpaired,
                 "baseline": None, "harness": None, "delta": None, "compute_roi": None, "cases": []}
     totals: dict[str, dict[str, Any]] = {}
     for variant in ("baseline", "harness"):
@@ -189,7 +194,7 @@ def compare(project: Project) -> dict:
     delta = {key: _difference(totals["harness"][key], totals["baseline"][key])
              for key in ("pass_rate", "seconds", "tokens", "cost", "tool_calls")}
     compute_roi = _compute_roi_summary(totals, delta)
-    return {"status": "ok", "paired_cases": len(details), "unpaired_cases": unpaired,
+    return {"status": "ok", "independent": independent, "paired_cases": len(details), "unpaired_cases": unpaired,
             "baseline": totals["baseline"], "harness": totals["harness"], "delta": delta,
             "compute_roi": compute_roi, "cases": details}
 

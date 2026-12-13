@@ -82,6 +82,13 @@ def cmd_init(args, project, catalog):
     lightened = selected == "light" and bool(needs) and not routine
     if lightened:
         selected = "full"
+    from autoharness.scope import risk
+    decision = risk(getattr(args, "scope", []))
+    decision["enforce"] = bool(getattr(args, "enforce_risk", False))
+    if decision["enforce"] and LEVELS.index(selected) < LEVELS.index(decision["recommended"]):
+        selected = decision["recommended"]
+    decision["effective"] = selected
+    decision["requested"] = args.mode or args.profile or "full"
     mode = "light" if selected == "light" else "full"
     checked = [c.name for c, _ in classified if c.requires]
     # an image to match is the case agents skip most (drawing from memory): light mode has to be argued for
@@ -95,7 +102,8 @@ def cmd_init(args, project, catalog):
             "\"<why no reference is needed>\"`")
     check_owner(project, project.active_id())
     task = project.init_task(args.task, mode=mode)
-    task._update_info(requested=requested)
+    task._update_info(requested=requested, risk=decision)
+    task.log(f"scope decision: {decision}, minimum={floor}")
     journal.snapshot(task)
     if mode == "light" and visual:
         task._update_info(light_reason=light_reason)
@@ -106,7 +114,7 @@ def cmd_init(args, project, catalog):
             task._update_info(prompt=prompt)
     if selected == "reviewed":
         task._update_info(profile="reviewed")
-    result = {"status": "ok", "task_id": task.id, "dir": str(task.dir), "mode": selected}
+    result = {"status": "ok", "task_id": task.id, "dir": str(task.dir), "mode": selected, "risk": decision}
     if raised:
         result["mode_raised"] = f"to {floor} by the min_mode setting ({floor_source})"
         task.log(f"mode raised to {floor} by the min_mode setting ({floor_source})")
@@ -221,6 +229,8 @@ def cmd_mode(args, project, catalog):
         task.log("upgraded to reviewed: an independent critic is required")
     info = task.info()
     level = "reviewed" if info.get("profile") == "reviewed" else "full"
+    if decision := info.get("risk"):
+        task._update_info(risk={**decision, "effective": level})
     nxt = ("A brief is recorded; carry on." if info.get("brief") else
            "Review the discovered candidates and record `autoharness brief ...` before adding tools.")
     if level == "reviewed":
@@ -443,8 +453,11 @@ def cmd_verify(args, project, catalog):
         item = runs.run(task, command, args.name or "", purpose, args.timeout,
                         redact=not getattr(args, "no_redact", False),
                         use_cache=not getattr(args, "no_cache", False))
-        with write_lock(project):
+        with write_lock(project, task):
             audit.append(task, "run", **{k: item[k] for k in ("n", "command", "for", "exit", "passed")})
+        if not item["passed"] and item.get("python_context", {}).get("missing"):
+            from autoharness import recovery
+            item["prior_recoveries"] = recovery.history(project, item["python_context"])
         if item.get("trivial"):
             out({"status": "not_a_check", "run": item, "next": runs.NOT_A_CHECK.format(command=command) + "."})
             return 1

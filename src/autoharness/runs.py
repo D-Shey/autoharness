@@ -766,8 +766,9 @@ def run(task: Task, command: str, name: str = "", purpose: str = "", timeout: fl
     if redact:
         from autoharness import secrets
         safe_command = secrets.redact_secrets(command)
+    from autoharness.hooks import write_lock
     if use_cache:
-        with transactions.locked(root):
+        with write_lock(task.project, task):
             items = task.info().get("runs", [])
             cached = find_memoized_run(items, safe_command, root)
             if cached is not None:
@@ -791,7 +792,7 @@ def run(task: Task, command: str, name: str = "", purpose: str = "", timeout: fl
     if redact:
         from autoharness import secrets
         output = secrets.redact_secrets(output)
-    with transactions.locked(root):
+    with write_lock(task.project, task):
         items = task.info().get("runs", [])
         n = len(items) + 1
         return _record(task, items, n, safe_command, name, purpose, code, timed_out, seconds, output)
@@ -860,6 +861,9 @@ def _record(task: Task, items: list, n: int, command: str, name: str, purpose: s
            | ({"failure_capture": failure_ctx} if failure_ctx else {}) \
            | ({"failure_signature": failure_sig} if failure_sig else {}) \
            | ({"stagnation_detected": True} if stagnated else {})
+    from autoharness import recovery
+    if context := recovery.describe(command, output, root):
+        item["python_context"] = context
     task._update_info(runs=items + [item])
     task.log(f"run #{n} `{command}`" + (f" for {purpose}" if purpose else "")
              + f": {'passed' if item['passed'] else 'failed'} (exit {code})"

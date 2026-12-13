@@ -1,6 +1,7 @@
 """Session state, agent hooks, tool gating and session claiming."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -90,7 +91,7 @@ def handoff(task: Task, session_id: str) -> str:
     return (f"autoharness: task {task.id} is active in this project and belongs to another agent session "
             f"({info.get('owner')}): \"{info.get('task', '')[:300]}\" (mode {info.get('mode', 'full')}"
             f"{', brief recorded' if info.get('brief') else ', no brief yet'}).{stale} Last steps: "
-            + (" | ".join(log[-3:]) or "none") + f". {held} Tell the user. If they want this session "
+            + (" | ".join(log[-3:]) or "none") + f". {held} Read tracked source without claiming via `autoharness observe <path>`. Tell the user. If they want this session "
             f"to carry that task on (or its session is gone), run `autoharness claim {session_id} --reason "
             "\"<their words>\"` and continue from `autoharness status`.")
 
@@ -113,10 +114,18 @@ def my_session(project: Project, task: Task | None = None) -> str:
     return agents.session_id(agent=agent if isinstance(agent, str) else None)
 
 
-def write_lock(project: Project):
+@contextmanager
+def write_lock(project: Project, task: Task | None = None):
     """The project lock, for a long command's writes (main holds it for every other command already)."""
     from autoharness import transactions
-    return transactions.locked(project.root)
+    with transactions.locked(project.root):
+        if task is not None:
+            active = project.active_id()
+            # Standalone library users can record a run without a managed task lifecycle.
+            if active != task.id and (active or task.info().get("status") or task.info().get("owner")):
+                raise HarnessError("active task changed while the command was running")
+            check_owner(project, task.id)
+        yield
 
 
 def cmd_claim(args, project, catalog):
@@ -183,7 +192,7 @@ def hook_context(catalog: Catalog, prompt: str, session_id: str = "") -> str | N
 # the other kind each is a plain character (`"the hero’s"`), as it always is in Bash
 SMART_SINGLE, SMART_DOUBLE = "‘’‚‛", "“”„"
 SMART_QUOTES = SMART_SINGLE + SMART_DOUBLE
-SHELL_SPECIAL = set(";|&<>#(){}`\r\n")
+SHELL_SPECIAL = set(";|&<>#(){}`")
 # stderr into the output the agent reads, and read-only filters of that output: harmless in both shells
 # an argument of such a filter: single-quoted, double-quoted with nothing either shell expands, or plain
 # spaces and tabs only between the parts: a newline is a new command, never an argument
@@ -192,7 +201,7 @@ FILTER_OPTION = r"(?:-[a-zA-Z]+|--[a-z][a-z-]*(?:=" + FILTER_ARG + r")?)"
 READ_ONLY_FILTER = (r"(?:(?:head|tail)(?:[ \t]+-[nc][ \t]*\+?\d+|[ \t]+-\d+)?"
                     r"|wc(?:[ \t]+-[lwcm]+)?"
                     r"|Select-Object(?:[ \t]+(?:-(?:First|Last|Skip)[ \t]+\d+|-(?:ExpandProperty|Property)[ \t]+" + FILTER_ARG + r"|-Unique|" + FILTER_ARG + r"))*"
-                    r"|Select-String(?:[ \t]+-[a-zA-Z]+)*[ \t]+" + FILTER_ARG +
+                    r"|Select-String(?:[ \t]+" + FILTER_ARG + r")+"
                     r"|Sort-Object(?:[ \t]+(?:-(?:Descending|Unique|CaseSensitive)|-Property[ \t]+" + FILTER_ARG + r"|" + FILTER_ARG + r"))*"
                     r"|sort(?:[ \t]+(?:-[ruMnRhbfVz]+|--(?:reverse|unique|numeric-sort|ignore-case)))*"
                     r"|(?:Format-Table|ft|Format-List|fl)(?:[ \t]+(?:-(?:AutoSize|Wrap|HideTableHeaders)|-Property[ \t]+" + FILTER_ARG + r"|" + FILTER_ARG + r"))*"
@@ -203,13 +212,15 @@ READ_ONLY_FILTER = (r"(?:(?:head|tail)(?:[ \t]+-[nc][ \t]*\+?\d+|[ \t]+-\d+)?"
                     r"|Out-String|ConvertFrom-Json)")
 TRAILING_OUTPUT = re.compile(r"(?:[ \t]+2>(?:&1|/dev/null|\$null)|[ \t]*\|[ \t]*" + READ_ONLY_FILTER + r")*\Z",
                              re.IGNORECASE)
+SEGMENT_READ_ONLY_PIPE = re.compile(r"\|[ \t]*" + READ_ONLY_FILTER + r"(?=[ \t]*(?:[;\r\n]|\Z))",
+                                    re.IGNORECASE)
 ENV_PREFIX = re.compile(r"^AUTOHARNESS_[A-Z_]+=")   # `AUTOHARNESS_AGENT=codex autoharness ...` in Bash
 PLAIN_ESCAPED = re.compile(r"[\w/\\.:-]")   # after an unquoted `\`: a path, not an escape of anything special
 
 
 def _plain_commands(command: str, bash: bool) -> list[list[str]] | None:
-    """The `&&`- or `;`-separated commands of `command` as lists of words, or None if it holds anything that
-    Bash or PowerShell could read as more than plain words. Deliberately stricter than both shells (a `#`, `|`
+    """Split on unquoted newlines, `&&` or `;`, returning None for ambiguous shell expressions.
+    Deliberately stricter than both shells (a `#`, unrecognized pipe
     or redirection outside quotes, `$'`, `@"`, and `$(` or a backtick anywhere but in single quotes, are
     refused outright), so that where the two disagree about quoting nothing slips through either. Only Bash
     gets `\\` line continuations and `\\"` inside double quotes; PowerShell reads a backslash literally."""
@@ -255,12 +266,18 @@ def _plain_commands(command: str, bash: bool) -> list[list[str]] | None:
             word = None
         elif ch == "\\" and not PLAIN_ESCAPED.match(command[i + 1:i + 2]):
             return None       # Bash would escape a quote or an operator here
-        elif command.startswith("&&", i) or ch == ";":   # `;`: Windows PowerShell 5.1 has no `&&`
+        elif command.startswith("&&", i) or ch in ";\r\n":   # `;` and newlines separate commands in both shells
             if word is not None:
                 words.append(word)
-            commands.append(words)
+            if words:
+                commands.append(words)
             words, word = [], None
             i += 1 if ch == "&" else 0
+        elif ch == "|" and (words or word is not None) and (m_pipe := SEGMENT_READ_ONLY_PIPE.match(command, i)):
+            if word is not None:
+                words.append(word)
+                word = None
+            i = m_pipe.end() - 1
         elif ch in SHELL_SPECIAL or ch in SMART_QUOTES:
             return None   # outside quotes PowerShell starts a string at a smart quote; Bash does not
         else:
@@ -316,10 +333,8 @@ def _is_openspec_command(words: list[str]) -> bool:
     return False
 
 
-def _is_autoharness_call(tool: str, tool_input: dict) -> bool:
-    """The skill, or one plain `autoharness ...` command (after any `cd <dir> &&`). Nothing may run after it
-    in the same call, so the gate is not passed by chaining another command on. The gate keeps the agent to
-    the procedure; it is not a sandbox (the agent may also `waive` it)."""
+def _is_autoharness_call(tool: str, tool_input: dict, *, allow_reads: bool = True) -> bool:
+    """Allow one CLI invocation or lookup with surrounding directory changes and safe reads."""
     if tool == "Skill":
         sk = str(tool_input.get("skill", "")).lower()
         return (
@@ -333,27 +348,40 @@ def _is_autoharness_call(tool: str, tool_input: dict) -> bool:
     commands = _plain_commands(command, bash=tool == "Bash")
     if not commands:
         return False
-    *prefix, last = commands
-    while tool == "Bash" and last and ENV_PREFIX.match(last[0]):
-        last = last[1:]
-    if not (last[:1] == ["autoharness"] or _looks_up_autoharness(last) or _is_openspec_command(last)):
+    chain = _normalized_chain(tool, commands)
+    if not allow_reads and any(c[:1] != ["cd"] for c in chain[:-1]):
         return False
-    norm_prefix = []
-    for c in prefix:
+    return _allowed_chain(command, chain)
+
+
+def _normalized_chain(tool: str, commands: list[list[str]]) -> list[list[str]]:
+    norm_cmds = []
+    for c in commands:
         cur = list(c)
         while tool == "Bash" and cur and ENV_PREFIX.match(cur[0]):
             cur = cur[1:]
-        norm_prefix.append(cur)
-    has_reader = any(_reads_only(c) for c in norm_prefix)
+        norm_cmds.append(cur)
+    return norm_cmds
+
+
+def _allowed_chain(command: str, norm_cmds: list[list[str]]) -> bool:
+    def _is_ah_cmd(c: list[str]) -> bool:
+        return c[:1] == ["autoharness"] or _is_openspec_command(c)
+
+    calls = sum(_is_ah_cmd(c) for c in norm_cmds)
+    if calls > 1 or (not calls and not any(_looks_up_autoharness(c) for c in norm_cmds)):
+        return False
+    has_reader = any(_reads_only(c) for c in norm_cmds)
     if has_reader and KEY_FILE.search(command):
         return False
-    return all((len(c) == 2 and c[0] == "cd") or _reads_only(c) for c in norm_prefix)
+    return all(_is_ah_cmd(c) or _looks_up_autoharness(c) or (len(c) == 2 and c[0] == "cd")
+               or _reads_only(c) for c in norm_cmds)
 
 
 READERS = {"ls", "dir", "pwd", "tree", "cat", "head", "tail", "type", "nl", "wc", "file", "stat",
            "rg", "grep", "egrep", "fgrep", "findstr", "select-string", "sls",
            "which", "where", "where.exe", "readlink", "realpath", "basename", "dirname", "cut",
-           "get-childitem", "gci", "get-location", "get-content", "gc", "get-item", "test-path", "resolve-path",
+           "get-childitem", "gci", "get-location", "get-content", "gc", "get-item", "get-command", "gcm", "test-path", "resolve-path",
            "get-process", "gps", "ps", "tasklist", "get-ciminstance", "gcim", "get-wmiobject", "gwmi",
            "pgrep", "uptime", "free", "df"}
 GIT_READERS = {"status", "log", "diff", "show", "ls-files", "branch", "remote", "rev-parse", "reflog", "grep", "describe"}
@@ -550,8 +578,8 @@ def _autoharness_words(tool: str, tool_input: dict) -> list[str]:
     if tool not in ("Bash", "PowerShell"):
         return []
     command = TRAILING_OUTPUT.sub("", _without_stdin(tool, str(tool_input.get("command", "")).strip()))
-    words = (_plain_commands(command, bash=tool == "Bash") or [[]])[-1]
-    return words[words.index("autoharness") + 1:] if "autoharness" in words else []
+    commands = _normalized_chain(tool, _plain_commands(command, bash=tool == "Bash") or [])
+    return next((words[1:] for words in commands if words[:1] == ["autoharness"]), [])
 
 
 # Flags that end a task on the user's word: the agent may pass them only after the user said something in the task
@@ -988,6 +1016,14 @@ def _hook_user_prompt(data, project, catalog, sid, state, active, saved_state, f
     return 0
 
 
+def _chain_example(tool: str, foreign: bool) -> str:
+    shell = tool if tool in ("Bash", "PowerShell") else "Bash"
+    for cmd in ("autoharness status; git status", "autoharness status"):
+        if _is_autoharness_call(shell, {"command": cmd}, allow_reads=not foreign):
+            return cmd
+    return ""
+
+
 def _hook_pre_tool(data, project, sid, state, active, saved_state, task_info, foreign, *, agy, kimi):
     """Apply shared pre-tool gating and encode denials for the calling agent."""
     def _deny(reason: str) -> int:
@@ -1010,7 +1046,7 @@ def _hook_pre_tool(data, project, sid, state, active, saved_state, task_info, fo
     # the key is never for tools, even in a call that looks like reading autoharness's own files
     if (key_reason := _writes_records(tool, tool_input, project.root)) == KEY_DENIED:
         return _deny(key_reason)
-    if _is_autoharness_call(tool, tool_input):
+    if _is_autoharness_call(tool, tool_input, allow_reads=not foreign or state == "waived"):
         if foreign and state != "waived" and _autoharness_subcommand(tool, tool_input) in ("init", "teardown"):
             reason = handoff(Task(project, active), sid)
             return _deny(reason)
@@ -1035,6 +1071,15 @@ def _hook_pre_tool(data, project, sid, state, active, saved_state, task_info, fo
                       "needs no harness, stop and ask the user; `autoharness waive` takes their words.")
             return _deny(reason)
         return 0  # the skill and its CLI always pass; only a recorded brief opens the gate
+    if active and not foreign and task_info.get("risk", {}).get("enforce") and state != "waived":
+        from autoharness.scope import required_upgrade
+        targets = None
+        if EDIT_TOOLS.match(tool):
+            targets = _path_values(tool_input)
+        elif tool in ("Bash", "PowerShell") and not _is_readonly_shell_call(tool, tool_input):
+            targets = _extract_shell_write_targets(str(tool_input.get("command", "")), bash=tool == "Bash")
+        if targets is not None and (level := required_upgrade(task_info, targets)):
+            return _deny(f"Scope changed. Run `autoharness mode {level}` before this operation.")
     if write_reason := _writes_records(tool, tool_input, project.root):
         return _deny(write_reason)
     if (state == "done" and active and not foreign and GATED_TOOLS.match(tool)
@@ -1106,7 +1151,7 @@ def _hook_pre_tool(data, project, sid, state, active, saved_state, task_info, fo
         reason = handoff(Task(project, active), sid) if foreign else (
             "autoharness first: invoke the `autoharness` skill, run `autoharness init`, review the skills and "
             "MCP servers it discovers, and record `autoharness brief ...` before using " + tool + ". "
-            "An autoharness command passes only on its own: `cd <dir> &&` (or `;`) before it is fine, "
+            f"Example: `{_chain_example(tool, foreign)}`. Use one autoharness invocation with optional cd and safe reads separated by ;, && or newlines, "
             "and at the end `2>&1` and read-only filters (`| head`, `| tail`, `| jq`, `| grep`, "
             "`| Select-Object -First N`, `| Out-String`, `| ConvertFrom-Json`); outside quotes no other "
             "`;`, `|`, `&&`, `#`, redirection or brackets; `$(...)` and backticks only inside single "

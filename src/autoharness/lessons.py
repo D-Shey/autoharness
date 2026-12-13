@@ -290,7 +290,8 @@ def extract_hindsight_lessons(task: Task) -> list[dict]:
                 "recovered_run": None,
                 "lesson": f"Component {target} failed {len(failed)} time(s) without recovery.",
             })
-    return extracted
+    from autoharness.recovery import suggestions
+    return extracted + suggestions(runs)
 
 
 def skill_roi_recommendations(project_root: Path) -> dict:

@@ -388,7 +388,7 @@ def cmd_check(args, project, catalog):
     elif not (args.result and args.passed):
         raise HarnessError("run the check with --run \"<command>\" (the exit code decides), or record what you "
                            "measured with --result \"<measured>\" --pass yes|no")
-    with write_lock(project):
+    with write_lock(project, task):
         item = evidence.record_check(task, args.result, args.passed == "yes", ran["n"] if ran else None, args.deviation)
     nxt = ("The fix took effect by its own measure: run `autoharness critic`." if args.passed == "yes" else
            "The check failed: the fix has not taken effect. Keep working on it and record the check again when it "
@@ -416,7 +416,7 @@ def cmd_critic(args, project, catalog):
         raise HarnessError("a dispute's ruling is recorded with your `--settled` summary of it: run that critic "
                            "yourself (`autoharness critic --dispute ...` without --run)")
     task = project.task()
-    with write_lock(project):
+    with write_lock(project, task):
         res = evidence.critic_prompt(catalog, task, args.dispute or "")
         res["answer_id"] = answers.issue(task, "critic", critic_subject(evidence.latest(task, "result")))
         if pair := res.pop("compare", None):
@@ -460,7 +460,7 @@ def cmd_critic(args, project, catalog):
         for t in threads:
             t.join()
         if errors:
-            with write_lock(project):
+            with write_lock(project, task):
                 answers.cancel(task, res["answer_id"])
                 if "quality" in res:
                     answers.cancel(task, res["quality"]["answer_id"])
@@ -469,7 +469,7 @@ def cmd_critic(args, project, catalog):
                          "(without --run) gives the prompt; hand it unchanged to a fresh subagent and record its "
                          "answer with `autoharness review --by critic --answer-file <file>`."})
             return 1
-        with write_lock(project):
+        with write_lock(project, task):
             return cmd_review(argparse.Namespace(answer_file=str(answer_file), by="critic", diff=None, worst=None,
                                                  fixable=None, settled=[], critic_run=args.run,
                                                  quality_file=quality_file and str(quality_file)), project, catalog)

@@ -218,6 +218,10 @@ def _merge_brief_draft(args, task) -> None:
     if getattr(args, "patch", False):
         if not draft:
             raise HarnessError("no brief.draft.json found for --patch: submit a full `autoharness brief` first")
+        if args.verify and not args.verify_template:
+            draft.pop("verify_template", None)
+        elif args.verify_template and not args.verify:
+            draft.pop("verify", None)
         for field in _BRIEF_ALL_FIELDS:
             if getattr(args, field, None) is None and field in draft:
                 setattr(args, field, draft[field])
@@ -238,13 +242,35 @@ def cmd_brief(args, project, catalog):
     from autoharness import verification
     task = project.task()
     _merge_brief_draft(args, task)
+    issues: list[dict[str, str]] = []
+    def issue(field: str, message: str, fix: str) -> None:
+        issues.append({"id": "brief." + field, "field": field, "reason": message, "fix": fix})
+
     if bool(args.verify) == bool(args.verify_template):
-        raise HarnessError("brief requires either --verify or --verify-template")
+        issue("verify", "brief requires either --verify or --verify-template", "choose exactly one")
+    if not CREATE_RE.search(args.gaps) and not args.gaps.strip().lower().startswith("none"):
+        issue("gaps", "--gaps must name each skill you will create (`create <skill-name>: <capability>`) or start with `none:`",
+              "use create <skill-name>: <capability> or none: <coverage>")
+    try:
+        _check_constraints(args.constraints, task)
+    except HarnessError as exc:
+        issue("constraints", str(exc), "quote only a user restriction or use none")
+    method = args.method.strip()
+    if "searched:" not in method.lower() or not (SOURCE.search(method)
+                                                 or re.search(r"nothing usable", method, re.IGNORECASE)):
+        issue("method", "--method must describe the method, its source and searched: <queries>",
+              "give a source URL or nothing usable; searched: <queries>")
+    if issues:
+        counts = dict(task.info().get("brief_corrections", {}))
+        for failure in issues:
+            counts[failure["id"]] = counts.get(failure["id"], 0) + 1
+        task._update_info(brief_corrections=counts)
+        task.log("brief corrections: " + ", ".join(i["id"] for i in issues))
+        out({"status": "error", "error": " ".join(i["reason"] for i in issues), "issues": issues,
+             "next": "autoharness brief --patch with corrected fields"})
+        return 1
     verify = verification.guide(args.verify_template)["brief_verify"] if args.verify_template else args.verify
     planned = list(dict.fromkeys(CREATE_RE.findall(args.gaps)))
-    if not planned and not args.gaps.strip().lower().startswith("none"):
-        raise HarnessError("--gaps must name each skill you will create (`create <skill-name>: <capability>`) "
-                           "or start with `none:` and say why the tools at hand cover every capability")
     kept = project.kept()["skills"]
     for name in planned:
         library.validate_name(name)
@@ -254,7 +280,6 @@ def cmd_brief(args, project, catalog):
                                f"create it again. Cover its areas with `<area>: skill {name} (searched: <query>)`, "
                                f"name it in --candidates as `{name}: take, <why>`, drop it from --gaps, and edit "
                                f"{project.agent.skills_dir}/{name}/SKILL.md in place with what this task teaches")
-    _check_constraints(args.constraints, task)
     all_searches = list(task.info().get("searches", []))
     for d in task.info().get("discovery", []):
         if "query" in d and "results" in d and "error" not in d and "skipped" not in d:
@@ -275,15 +300,6 @@ def cmd_brief(args, project, catalog):
             "know-how, not a tool for that, while a script written blind does not show you what is on screen. Cover "
             "it with an MCP server: `autoharness search mcp \"<query>\"`, then `<area>: mcp <name> (searched: "
             "<query>)` in --domains and `<name>: take, <why>` in --candidates. Skills may cover other areas.")
-    method = args.method.strip()
-    if "searched:" not in method.lower() or not (SOURCE.search(method)
-                                                 or re.search(r"nothing usable", method, re.IGNORECASE)):
-        raise HarnessError(
-            "--method must say how this kind of work is done well, from sources you found and read before starting, "
-            "not from memory: `<technique or steps>: <url of the page you read, not a site's front page>; ...; "
-            "searched: <queries>`. Search the web (and the docs, "
-            "papers, repos, tutorials of the field) for how others solved it: the algorithm, the workflow, the "
-            "pitfalls. Only if nothing usable turned up: `nothing usable; searched: <queries>`.")
     reqs = evidence.requirements(catalog, task)
     is_media = bool(reqs.get("media"))
     if is_media and not (args.fidelity or "").strip():

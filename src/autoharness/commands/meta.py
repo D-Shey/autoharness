@@ -13,7 +13,13 @@ RIPE_NEXT = (f"`ripe_insights` were confirmed by {lessons.RIPE} or more tasks: f
 
 def cmd_eval(args, project, catalog):
     from autoharness import evals
-    if args.action == "record":
+    if args.action == "blind":
+        from autoharness.blind import paired
+        if not all((args.dataset, args.baseline_runner, args.harness_runner, args.judge, args.model)):
+            raise HarnessError("blind requires --dataset --baseline-runner --harness-runner --judge --model")
+        out(paired(project, Path(args.dataset), Path(args.baseline_runner), Path(args.harness_runner),
+                   Path(args.judge), args.model, args.timeout, args.token_budget, args.simulation))
+    elif args.action == "record":
         if args.case is None or args.variant is None or args.passed is None:
             raise HarnessError("eval record requires --case, --variant and --passed")
         entry = evals.record(project, args.case, args.variant, args.passed, args.seconds,
