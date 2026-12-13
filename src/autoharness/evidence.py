@@ -1321,8 +1321,8 @@ def check_component_composition(task: Task) -> dict[str, Any]:
         exports[p.stem] = defs
 
     mismatches: list[str] = []
-    for stem, tree in trees.items():
-        for node in ast.walk(tree):
+    for stem, mod_tree in trees.items():
+        for node in ast.walk(mod_tree):
             if isinstance(node, ast.ImportFrom) and node.module:
                 target_mod = node.module.split(".")[-1]
                 if target_mod in exports and target_mod != stem:
