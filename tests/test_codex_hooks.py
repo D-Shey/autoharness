@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+
+from autoharness import cli, hooks
+
+
+def test_codex_install_hook_project_and_user(tmp_path: Path, monkeypatch, capsys):
+    # Preserve existing user hooks (e.g. SessionStart) when installing Codex hooks
+    codex_dir = tmp_path / ".codex"
+    codex_dir.mkdir(parents=True)
+    hooks_file = codex_dir / "hooks.json"
+    hooks_file.write_text(
+        json.dumps({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo hi", "timeout": 3}]}]}}),
+        encoding="utf-8",
+    )
+
+    assert cli.main(["--project", str(tmp_path), "--agent", "codex", "install-hook"]) == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["status"] == "installed"
+    assert Path(res["settings"]) == hooks_file
+
+    data = json.loads(hooks_file.read_text(encoding="utf-8"))
+    assert "SessionStart" in data["hooks"]
+    for ev in ("UserPromptSubmit", "PreToolUse", "Stop"):
+        assert ev in data["hooks"]
+        entry = data["hooks"][ev][-1]
+        assert entry["hooks"][0]["timeout"] == hooks.CODEX_HOOK_TIMEOUT == 3
+        assert hooks._our_hook_command(entry["hooks"][0]["command"])
+
+    # Idempotent re-install
+    assert cli.main(["--project", str(tmp_path), "--agent", "codex", "install-hook"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "already_installed"
+
+    # Remove preserves non-autoharness hooks
+    assert cli.main(["--project", str(tmp_path), "--agent", "codex", "install-hook", "--remove"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "removed"
+    cleaned = json.loads(hooks_file.read_text(encoding="utf-8"))
+    assert "SessionStart" in cleaned["hooks"]
+    assert "PreToolUse" not in cleaned["hooks"]
+
+    # --user targets ~/.codex/hooks.json
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    assert cli.main(["--project", str(tmp_path), "--agent", "codex", "install-hook", "--user"]) == 0
+    user_res = json.loads(capsys.readouterr().out)
+    assert user_res["status"] == "installed"
+    assert Path(user_res["settings"]) == fake_home / ".codex" / "hooks.json"
+    assert (fake_home / ".codex" / "hooks.json").is_file()
+
+
+def test_codex_hook_supports_thread_id_and_pretool_gate(tmp_path: Path, monkeypatch, capsys):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    # 1. UserPromptSubmit with Codex thread_id creates pending session state
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(json.dumps({
+            "hook_event_name": "UserPromptSubmit",
+            "thread_id": "codex-thread-42",
+            "prompt": "build a full web scraper with Playwright",
+        })),
+    )
+    assert cli.main(["--project", str(tmp_path), "--agent", "codex", "hook"]) == 0
+    out_prompt = json.loads(capsys.readouterr().out)
+    assert "autoharness" in out_prompt["hookSpecificOutput"]["additionalContext"]
+
+    # 2. PreToolUse Bash is denied while session is pending
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(json.dumps({
+            "hook_event_name": "PreToolUse",
+            "thread_id": "codex-thread-42",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hello"},
+        })),
+    )
+    assert cli.main(["--project", str(tmp_path), "--agent", "codex", "hook"]) == 0
+    out_tool = json.loads(capsys.readouterr().out)
+    assert out_tool["hookSpecificOutput"]["permissionDecision"] == "deny"

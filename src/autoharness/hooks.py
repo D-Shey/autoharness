@@ -1055,7 +1055,7 @@ def cmd_hook(args, project, catalog=None):
             return 0
         data, project, event, agy, kimi = normalized
 
-        sid = str(data.get("session_id") or "")
+        sid = str(data.get("session_id") or data.get("thread_id") or "")
         saved_state = session_state(sid) if sid else {}
         state = saved_state.get("state")
         active = project.active_id()
@@ -1270,16 +1270,19 @@ def hook_command() -> str:
     return f"{exe} -m autoharness hook"
 
 
-def _hook_handler(matcher: str | None = None) -> dict:
-    entry: dict[str, Any] = {"hooks": [{"type": "command", "command": hook_command(), "timeout": 10}]}
+CODEX_HOOK_TIMEOUT = 3
+
+
+def _hook_handler(matcher: str | None = None, *, timeout: int = 10) -> dict:
+    entry: dict[str, Any] = {"hooks": [{"type": "command", "command": hook_command(), "timeout": timeout}]}
     if matcher:
         entry = {"matcher": matcher, **entry}
     return entry
 
 
-def install_hook(settings: Path, remove: bool = False) -> str:
-    """Add or remove the autoharness hooks in a Claude Code settings file, keeping everything else."""
-    data = json.loads(settings.read_text("utf-8")) if settings.exists() else {}
+def install_hook(settings: Path, remove: bool = False, *, timeout: int = 10) -> str:
+    """Add or remove the autoharness hooks in a Claude Code settings file or Codex hooks.json, keeping everything else."""
+    data = json.loads(settings.read_text("utf-8-sig")) if settings.exists() else {}
     hooks = data.setdefault("hooks", {})
     ours = lambda h: _our_hook_command(h.get("command") or "")  # noqa: E731
     wanted = {"UserPromptSubmit": None, "PreToolUse": PRE_TOOL_MATCHER, "Stop": None}
@@ -1287,7 +1290,12 @@ def install_hook(settings: Path, remove: bool = False) -> str:
     for event, matcher in wanted.items():
         entries = hooks.setdefault(event, [])
         mine = [e for e in entries if any(ours(h) for h in e.get("hooks", []))]
-        stale = any(h.get("command") != hook_command() for e in mine for h in e.get("hooks", []) if ours(h))
+        stale = any(
+            h.get("command") != hook_command() or h.get("timeout") != timeout
+            for e in mine
+            for h in e.get("hooks", [])
+            if ours(h)
+        )
         if remove or (mine and mine[0].get("matcher") != matcher) or stale:
             for e in mine:
                 e["hooks"] = [h for h in e["hooks"] if not ours(h)]
@@ -1295,7 +1303,7 @@ def install_hook(settings: Path, remove: bool = False) -> str:
             changed = changed or bool(mine)
             mine = []
         if not remove and not mine:
-            entries.append(_hook_handler(matcher))
+            entries.append(_hook_handler(matcher, timeout=timeout))
             changed = True
         if not hooks[event]:
             del hooks[event]
@@ -1303,6 +1311,11 @@ def install_hook(settings: Path, remove: bool = False) -> str:
         return "not_installed" if remove else "already_installed"
     transactions.atomic_write(settings, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
     return "removed" if remove else "installed"
+
+
+def install_codex_hook(hooks_file: Path, remove: bool = False) -> str:
+    """Add or remove the autoharness hooks in OpenAI Codex CLI hooks.json (3s timeout limit)."""
+    return install_hook(hooks_file, remove=remove, timeout=CODEX_HOOK_TIMEOUT)
 
 
 def agy_hook_command() -> str:
@@ -1486,6 +1499,17 @@ def cmd_install_hook(args, project, catalog):
         status = install_agy_hook(settings, remove=args.remove)
         out({"status": status, "settings": str(settings), "command": hook_command(),
              "next": "Takes effect in new agy sessions: restart agy (a project hooks.json loads once the folder is trusted)."})
+        return 0
+    if project.agent.name == "codex":
+        if args.settings:
+            settings = Path(args.settings)
+        elif args.user:
+            settings = Path.home() / ".codex" / "hooks.json"
+        else:
+            settings = project.root / ".codex" / "hooks.json"
+        status = install_codex_hook(settings, remove=args.remove)
+        out({"status": status, "settings": str(settings), "command": hook_command(),
+             "next": "Takes effect in new Codex sessions (trust hooks in Codex /hooks if prompted; project .codex/hooks.json loads once trusted)."})
         return 0
     if args.settings:
         settings = Path(args.settings)
