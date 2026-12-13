@@ -109,6 +109,7 @@ def test_codex_hook_supports_thread_id_and_pretool_gate(tmp_path: Path, monkeypa
         ("Bash", "git branch -a"),
         ("Bash", "find src -name '*.py'"),
         ("PowerShell", "Get-Content README.md"),
+        ("PowerShell", "Get-Content .agents/skills/autoharness/SKILL.md -Raw; autoharness --agent zcode init \"test\""),
         ("PowerShell", "Get-ChildItem src"),
         ("PowerShell", "Select-String -Pattern def src\\autoharness\\hooks.py"),
     ):
@@ -123,6 +124,19 @@ def test_codex_hook_supports_thread_id_and_pretool_gate(tmp_path: Path, monkeypa
         )
         assert cli.main(["--project", str(tmp_path), "--agent", "codex", "hook"]) == 0
         assert capsys.readouterr().out.strip() == "", allowed_cmd
+
+    # 3b. Pure critical/opinion question does not put a fresh session into pending
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(json.dumps({
+            "hook_event_name": "UserPromptSubmit",
+            "thread_id": "codex-thread-qna",
+            "prompt": "что думаешь о проекте если критически подойти может то все бред, может не хватает главнго может надо все переделывать или есть ключевые проблемы. Чего не хватает",
+        })),
+    )
+    assert cli.main(["--project", str(tmp_path), "--agent", "codex", "hook"]) == 0
+    assert capsys.readouterr().out.strip() == ""
+    assert hooks.session_state("codex-thread-qna").get("state") != "pending"
 
     # 4. Foreign session cannot use read-only shell commands to bypass task handoff
     monkeypatch.setenv("CODEX_THREAD_ID", "codex-thread-owner")

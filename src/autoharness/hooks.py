@@ -143,9 +143,30 @@ def cmd_claim(args, project, catalog):
     return 0
 
 
+_WORK_VERBS = re.compile(
+    r"(?:\b(?:fix|bugfix|implement|refactor|build|create|add|update|edit|write|delete|remove|"
+    r"commit|push|install|run|test|deploy|migrate|rewrite|change|modify|patch|debug|setup|configure)\b|"
+    r"\b(?:исправ\w*|пофикс\w*|фикси\w*|допил\w*|передела\w*|перепиш\w*|реализ\w*|внедр\w*|"
+    r"добав\w*|созда\w*|удал\w*|убер\w*|обнов\w*|напиш\w*|измен\w*|поменя\w*|настро\w*|"
+    r"запуст\w*|провер\w*|протест\w*|закоммит\w*|запуш\w*|переустанов\w*|сдела\w*))",
+    re.IGNORECASE,
+)
+_QUESTION_HINT = re.compile(
+    r"(?:\?\s*$|\b(?:what|why|how|explain|describe|critique|opinion)\b|"
+    r"что\s+думаешь|как\s+думаешь|почему|зачем|чего\s+не\s+хватает|что\s+не\s+так|"
+    r"оцени|разбери|объясни|расскажи|критическ\w*)",
+    re.IGNORECASE,
+)
+
+
+def _is_pure_question(prompt: str) -> bool:
+    """Return True when the prompt asks for analysis/opinion/explanation with no request to edit or run code."""
+    return bool(prompt.strip()) and not _WORK_VERBS.search(prompt) and bool(_QUESTION_HINT.search(prompt))
+
+
 def hook_context(catalog: Catalog, prompt: str, session_id: str = "") -> str | None:
-    """The reminder a prompt hook injects, or None for short replies."""
-    if len(text.words(prompt)) < HOOK_MIN_WORDS:
+    """The reminder a prompt hook injects, or None for short replies or pure questions."""
+    if len(text.words(prompt)) < HOOK_MIN_WORDS or _is_pure_question(prompt):
         return None
     caps = catalog.classify(prompt)
     listed = ("This task likely needs: " + "; ".join(f"{c.name} ({c.description})" for c, _ in caps) + ". "
@@ -315,8 +336,18 @@ def _is_autoharness_call(tool: str, tool_input: dict) -> bool:
     *prefix, last = commands
     while tool == "Bash" and last and ENV_PREFIX.match(last[0]):
         last = last[1:]
-    return (all(len(c) == 2 and c[0] == "cd" for c in prefix)
-            and (last[:1] == ["autoharness"] or _looks_up_autoharness(last) or _is_openspec_command(last)))
+    if not (last[:1] == ["autoharness"] or _looks_up_autoharness(last) or _is_openspec_command(last)):
+        return False
+    norm_prefix = []
+    for c in prefix:
+        cur = list(c)
+        while tool == "Bash" and cur and ENV_PREFIX.match(cur[0]):
+            cur = cur[1:]
+        norm_prefix.append(cur)
+    has_reader = any(_reads_only(c) for c in norm_prefix)
+    if has_reader and KEY_FILE.search(command):
+        return False
+    return all((len(c) == 2 and c[0] == "cd") or _reads_only(c) for c in norm_prefix)
 
 
 READERS = {"ls", "dir", "pwd", "tree", "cat", "head", "tail", "type", "nl", "wc", "file", "stat",
