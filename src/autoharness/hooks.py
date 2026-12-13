@@ -315,14 +315,6 @@ def _is_autoharness_call(tool: str, tool_input: dict) -> bool:
     *prefix, last = commands
     while tool == "Bash" and last and ENV_PREFIX.match(last[0]):
         last = last[1:]
-    norm_cmds = []
-    for c in commands:
-        cur = list(c)
-        while tool == "Bash" and cur and ENV_PREFIX.match(cur[0]):
-            cur = cur[1:]
-        norm_cmds.append(cur)
-    if all(_reads_only(c) or (len(c) == 2 and c[0] == "cd") for c in norm_cmds) and any(_reads_only(c) for c in norm_cmds):
-        return True
     return (all(len(c) == 2 and c[0] == "cd" for c in prefix)
             and (last[:1] == ["autoharness"] or _looks_up_autoharness(last) or _is_openspec_command(last)))
 
@@ -337,6 +329,10 @@ GIT_READERS = {"status", "log", "diff", "show", "ls-files", "branch", "remote", 
 _GIT_BRANCH_SAFE_FLAGS = {"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list", "--show-current"}
 _FIND_UNSAFE_PREFIXES = ("-exec", "-ok", "-delete", "-fprint", "-fls")
 CLEANUP_COMMANDS = {"taskkill", "taskkill.exe", "stop-process", "spps", "kill", "pkill"}
+PROCESS_DIAGNOSTICS = {
+    "get-process", "gps", "ps", "tasklist", "get-ciminstance", "gcim",
+    "get-wmiobject", "gwmi", "pgrep", "uptime", "free", "df",
+}
 
 
 def _reads_only(words: list[str]) -> bool:
@@ -363,8 +359,8 @@ def _reads_only(words: list[str]) -> bool:
             return all(a in _GIT_BRANCH_SAFE_FLAGS for a in args)
         if sub == "reflog":
             return not args or args[0].lower() in {"show", "exists"}
-        if sub == "remote" and args and args[0].lower() in {"add", "remove", "rm", "rename", "set-url", "prune"}:
-            return False
+        if sub == "remote":
+            return not args or args[0].lower() in {"-v", "--verbose", "show", "get-url"}
         return True
     return False
 
@@ -403,6 +399,8 @@ def _is_recovery_call(tool: str, tool_input: dict) -> bool:
     head = last[0].lower()
     if RECORDS.search(command) or KEY_FILE.search(command):
         return False
+    if head in PROCESS_DIAGNOSTICS:
+        return True
     if head in CLEANUP_COMMANDS and len(last) > 1:
         return True
     if head == "git" and len(last) >= 3:

@@ -84,6 +84,8 @@ def test_codex_hook_supports_thread_id_and_pretool_gate(tmp_path: Path, monkeypa
         "git branch -D feat",
         "git reflog expire",
         "git diff --output=out.patch",
+        "git remote update",
+        "git remote set-head origin -a",
         "rg foo && rm bar",
     ):
         monkeypatch.setattr(
@@ -122,7 +124,24 @@ def test_codex_hook_supports_thread_id_and_pretool_gate(tmp_path: Path, monkeypa
         assert cli.main(["--project", str(tmp_path), "--agent", "codex", "hook"]) == 0
         assert capsys.readouterr().out.strip() == "", allowed_cmd
 
-    # 4. Stop event with Codex thread_id completes cleanly when no task is open
+    # 4. Foreign session cannot use read-only shell commands to bypass task handoff
+    monkeypatch.setenv("CODEX_THREAD_ID", "codex-thread-owner")
+    assert cli.main(["--project", str(tmp_path), "--agent", "codex", "init", "owner task"]) == 0
+    capsys.readouterr()
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(json.dumps({
+            "hook_event_name": "PreToolUse",
+            "thread_id": "codex-thread-other",
+            "tool_name": "Bash",
+            "tool_input": {"command": "rg -n def src"},
+        })),
+    )
+    assert cli.main(["--project", str(tmp_path), "--agent", "codex", "hook"]) == 0
+    out_foreign = json.loads(capsys.readouterr().out)
+    assert out_foreign["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # 5. Stop event with Codex thread_id completes cleanly when no task is open
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(json.dumps({
