@@ -28,7 +28,7 @@ def test_c1_ui_anti_slop_detector_and_critic_prompt(tmp_path: Path):
     assert stencil.detect_ui_slop("print('hello!')", "app.py")["checked"] is False
 
     # critic_prompt surfaces UI Anti-Slop audit for HTML deliverables
-    assert cli.main(["--project", str(tmp_path), "init", "build ui", "--mode", "light"]) == 0
+    assert cli.main(["--project", str(tmp_path), "--agent", "agy", "init", "build ui", "--mode", "light"]) == 0
     proj = Project(tmp_path, "agy")
     task = proj.task()
     ui_file = tmp_path / "page.html"

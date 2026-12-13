@@ -109,7 +109,7 @@ def test_f6_harness_tax_scorecard_and_tiered_reviewer_routing(tmp_path: Path, mo
 
 
 def test_f7_scratch_quarantine_salvage_and_component_composition(tmp_path: Path, capsys):
-    rc = cli.main(["--project", str(tmp_path), "init", "build component pipeline", "--mode", "full"])
+    rc = cli.main(["--project", str(tmp_path), "--agent", "agy", "init", "build component pipeline", "--mode", "full"])
     assert rc == 0
     init_out = json.loads(capsys.readouterr().out)
     assert Path(init_out["scratch_dir"]).is_dir()

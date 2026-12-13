@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from autoharness import agents, config, egress, history, lessons, library, recipes, registry, text
 from autoharness.catalog import Catalog

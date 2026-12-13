@@ -56,7 +56,7 @@ def test_c1_registry_reliability_manifest_resolve_and_cache(monkeypatch):
 
 
 def test_c2_plan_vs_code_component_coverage_and_token_savings(tmp_path: Path):
-    assert cli.main(["--project", str(tmp_path), "init", "build multi-comp", "--mode", "light"]) == 0
+    assert cli.main(["--project", str(tmp_path), "--agent", "agy", "init", "build multi-comp", "--mode", "light"]) == 0
     proj = Project(tmp_path, "agy")
     task = proj.task()
     task._update_info(brief={

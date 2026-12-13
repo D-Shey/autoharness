@@ -117,7 +117,7 @@ def test_c3_trust_2026_hardening_rules(tmp_path: Path):
     from autoharness.commands import tools
     comp_root = tmp_path / "comp_proj"
     comp_root.mkdir()
-    assert cli.main(["--project", str(comp_root), "init", "check composite", "--mode", "light"]) == 0
+    assert cli.main(["--project", str(comp_root), "--agent", "agy", "init", "check composite", "--mode", "light"]) == 0
     proj = Project(comp_root, "agy")
     t_obj = proj.task()
     t_obj.add_mcp("nettool", {"command": "echo", "args": ["ok"]}, source="catalog",
