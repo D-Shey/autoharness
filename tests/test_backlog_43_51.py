@@ -75,6 +75,8 @@ def test_c2_plan_vs_code_component_coverage_and_token_savings(tmp_path: Path):
     comp_a.write_text("x = 1\n", encoding="utf-8")
     evidence.add(task, comp_a, "component", extra={"for": "C1"})
     runs.run(task, 'python -c "assert 1 == 1"', purpose="C1")
+    assert evidence.check_component_coverage(task)["unverified"] == ["C1", "C2"]
+    runs.run(task, 'python -c "import c1; assert c1.x == 1"', purpose="C1")
 
     cov = evidence.check_component_coverage(task)
     assert cov["planned"] == ["C1", "C2"]

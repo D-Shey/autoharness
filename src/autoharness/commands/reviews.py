@@ -14,6 +14,20 @@ from autoharness.env import HarnessError, Task
 from autoharness.hooks import write_lock
 
 
+def _component_feedback(task: Task) -> dict:
+    """Keep drafts available for critique while surfacing gaps before completion."""
+    coverage = evidence.check_component_coverage(task)
+    missing, unverified = coverage["missing_evidence"], coverage["unverified"]
+    if missing or unverified:
+        return {"component_gaps": (
+            f"Complete declared components before submitting the whole. Missing evidence: {missing}. "
+            f"Missing or failed checks: {unverified}. For each listed ID, record its own artifact with "
+            "`autoharness evidence add <file> --kind component --for C1` and check its requirements "
+            "with `autoharness verify run <command> --for C1` (replace C1 with that ID). "
+            "Inspect each component against its inputs, correct discrepancies, then submit the result.")}
+    return {}
+
+
 def cmd_evidence(args, project, catalog):
     task = project.task()
     if args.action == "list":
@@ -45,9 +59,10 @@ def cmd_evidence(args, project, catalog):
             and (unready := task.planned_skill_problems()[0] + _skills_not_installed(project, task)):
         raise HarnessError("prepare before the first result or component: the skills the brief creates hold the know-how the "
                            "work is built on, from the sources you read. " + "; ".join(unready))
+    feedback = _component_feedback(task) if args.action == "diff" or args.kind == "result" else {}
     if args.action == "diff":
         item = evidence.add_diff(task, project.root, args.base, args.note or "")
-        out({"status": "ok", "evidence": item,
+        out({"status": "ok", **feedback, "evidence": item,
              "next": "Recorded as a new version of the whole result: the critic sees the latest diff, not earlier "
                      "ones. " + evidence.self_review_hint(task)})
         return 0
@@ -85,7 +100,7 @@ def cmd_evidence(args, project, catalog):
         if item.get("stencil_id"):
             nxt = (f"Structural stencil #{item['stencil_id']} ({item.get('stencil_mode', 'blueprint')}) automatically "
                    f"scanned and registered in .autoharness/stencils/. Inspect with `autoharness stencil show {item['stencil_id']}` "
-                   f"or verify target alignment with `autoharness stencil check {item['stencil_id']} <target>`. ") + nxt
+                   f"or verify target alignment with `autoharness stencil check {item['stencil_id']} --target <target>`. ") + nxt
         nxt = ("Check that it is the thing itself the task names (the original, as published or as it really "
                "is), not someone's version of it (fan art, a remake, a mockup, an example from a blog): a "
                "version is only a hint, find the original. A page that only shows it among other things (search "
@@ -105,7 +120,7 @@ def cmd_evidence(args, project, catalog):
                f"result (#{whole['n']}, {whole['size'][0]}x{whole['size'][1]} px): sizes, shapes and details cannot "
                "be taken from it at the result's scale. Find a larger version of it and add it too. " + nxt)
         warnings.append(f"reference #{ref['n']} is under half the size of result #{whole['n']}")
-    out({"status": "ok", "evidence": item, "next": nxt} | ({"warnings": warnings} if warnings else {}))
+    out({"status": "ok", **feedback, "evidence": item, "next": nxt} | ({"warnings": warnings} if warnings else {}))
     return 0
 
 

@@ -1346,10 +1346,11 @@ def check_component_coverage(task: Task) -> dict[str, Any]:
         for e in info.get("evidence", [])
         if e.get("kind") == "component" and e.get("for")
     }
-    verified_fors: set[str] = set()
-    for r in info.get("runs", []):
-        if r.get("passed") and r.get("for"):
-            verified_fors.update(p.strip() for p in str(r["for"]).split(",") if p.strip())
+    verified_fors = set()
+    for component in planned:
+        latest = runs.latest_for(task, component)
+        if latest and latest.get("passed") and not latest.get("trivial") and not latest.get("hollow_check"):
+            verified_fors.add(component)
     return {
         "planned": planned,
         "missing_evidence": [cid for cid in planned if cid not in comp_fors],

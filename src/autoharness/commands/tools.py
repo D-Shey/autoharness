@@ -136,7 +136,7 @@ def cmd_add(args, project, catalog):
              **({"missing_tools": missing} if missing else {}), **({"warnings": warnings} if warnings else {}),
              "scan_findings": [f.__dict__ for f in findings],
              "next": f"Read {where / 'SKILL.md'} now and follow it: a running session may not list a new skill "
-                     "until it restarts. Smoke-test the parts you will use before relying on it."})
+                     "until it restarts. Check its instructions against the actual task. Identify an applicable step, verify it in a component test and cite that step in the evidence note. If a required capability is missing, search for it and update the brief before proceeding."})
     return 0
 
 

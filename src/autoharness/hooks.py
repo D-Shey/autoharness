@@ -1011,6 +1011,15 @@ def _hook_user_prompt(data, project, catalog, sid, state, active, saved_state, f
     if kimi:
         sys.stdout.write(ctx + "\n")
         return 0
+    if agy:
+        ctx = ("This is Antigravity CLI (agy). Use ~/.gemini/config/skills/autoharness/SKILL.md "
+               "and `autoharness --agent agy init` with the exact request, including every constraint. "
+               "If another skills directory suggests --agent gemini, use agy for this session. "
+               "Use built-in search before the brief. Defer shell downloads until after the brief. "
+               "When the task requires a reference, inspect the original before deciding details. "
+               "Check that it covers all requested entities and relationships. Record reference and facts "
+               "before implementation. Test components separately. Read the actual verdict of a running "
+               "critic, resolve major findings and recheck the newest result before teardown. " + ctx)
     out({"injectSteps": [{"ephemeralMessage": ctx}]} if agy else
         {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}})
     return 0
@@ -1136,8 +1145,16 @@ def _hook_pre_tool(data, project, sid, state, active, saved_state, task_info, fo
         if (missing := cli_ref("_skills_not_installed", _skills_not_installed)(
                 project, Task(project, active), templates=False)):
             reason = ("Install what the brief covers its areas with before doing the work, so the work is done "
-                      "with it, not around it: " + "; ".join(missing) + ". Reading files stays open.")
+                      "with it, not around it: " + "; ".join(missing) + ". Run each install in a separate tool call. Reading files stays open.")
             return _deny(reason)
+        # Acquisition and extraction may themselves require writing a helper.
+        # Interrupt once per task, then leave those preparatory edits available.
+        if (sid and EDIT_TOOLS.match(tool) and saved_state.get("input_reminder") != active
+                and not any(e["kind"] == "reference" for e in task_info.get("evidence", []))
+                and (input_reason := evidence.needs_facts(Catalog.load(), Task(project, active)))):
+            set_session_state(sid, **(session_state(sid) | {"input_reminder": active}))
+            return _deny(input_reason + ". Inspect the original and register it before implementation. "
+                         "If this edit prepares the input itself, retry it now.")
     if (state == "done" and active and not foreign and EDIT_TOOLS.match(tool)
             and (edit_reason := _unchecked_edits(sid, active, task_info))):
         return _deny(edit_reason)
@@ -1351,6 +1368,9 @@ def _stop_gate(data: dict, sid: str, state: str | None, active: str | None, task
         left.append("record the brief")
     if not task_info.get("runs") and not task_info.get("checks"):
         left.append("check the result (`autoharness verify run \"<command>\"`)")
+    if reviews and reviews[-1].get("worst") in ("major", "blocker"):
+        left.append("inspect the last review in `autoharness status`, resolve its findings and run "
+                    "a fresh critic on the updated result. Wait for the verdict before reporting completion")
     left.append("`autoharness teardown`")
     reason = (f"autoharness task {active} is still open: {task_info.get('task', '')[:200]!r}. Before you end "
               f"the turn: {'; '.join(left)} (teardown says what else it owes, such as a critic). If you are "

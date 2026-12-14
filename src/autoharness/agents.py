@@ -591,7 +591,7 @@ def sharing_skills_dir(agent: Agent, user: bool = False) -> list[Agent]:
 # ZCode sets ZCODE/ZCODE_SESSION_ID, agy sets ANTIGRAVITY_AGENT per command, and Claude Code sets CLAUDECODE.
 _DETECT = [("OPENCODE", "opencode"), ("OPENCODE_SESSION_ID", "opencode"),
            ("ZCODE", "zcode"), ("ZCODE_SESSION_ID", "zcode"),
-           ("ANTIGRAVITY_AGENT", "agy"), ("CLAUDECODE", "claude"), ("GEMINI_CLI", "gemini"), ("QWEN_CODE", "qwen"),
+           ("ANTIGRAVITY_AGENT", "agy"), ("ANTIGRAVITY_CONVERSATION_ID", "agy"), ("CLAUDECODE", "claude"), ("GEMINI_CLI", "gemini"), ("QWEN_CODE", "qwen"),
            ("GIGACODE_CLI", "gigacode"), ("CODEX_SANDBOX", "codex"), ("CODEX_THREAD_ID", "codex"), ("CURSOR_AGENT", "cursor")]
 
 

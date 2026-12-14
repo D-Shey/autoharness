@@ -31,7 +31,9 @@ def _check_domains(text: str, planned: list[str], candidates: str, searches: lis
              "itself is made of and takes skill in (for a picture: say figures, anatomy, light; for a service: say "
              "its protocol, data model, concurrency), named as specifically as the task allows; how you check it "
              "goes in --verify.")
-    entries = [e.strip() for e in (text or "").split(";") if e.strip()]
+    # Accept the spaced spelling produced by agents, then persist the canonical skill ID.
+    entries = [re.sub(r"^([^:]+:\s*skill\s+)local\s+([\w-]+)(?=\s*\()", r"\1local:\2",
+                      e.strip(), flags=re.IGNORECASE) for e in (text or "").split(";") if e.strip()]
     if len(entries) < MIN_DOMAINS:
         raise HarnessError(usage)
     run = {s["query"].strip().lower() for s in searches}
@@ -396,7 +398,15 @@ def cmd_brief(args, project, catalog):
                    "(`autoharness evidence add <file> --kind component`, `autoharness verify run ... --for C1`) "
                    "before full assembly. Do not attempt a monolithic build in one pass." if getattr(args, "components", None) else "")
     items = runs.brief_items(task.info()["brief"])
-    out({"status": "ok", "task_id": task.id, "planned_skills": planned, "warnings": warnings,
+    components = [i["id"] for i in items if i["id"].startswith("C")]
+    steps = ({"before_result": {"components": components,
+              "per_component": "Build separately, inspect against actual inputs, record component evidence "
+                               "and a meaningful passing verify run for each ID before integrating."}}
+             if components else {})
+    pending = _skills_not_installed(project, task, templates=False)
+    inputs = evidence.needs_facts(catalog, task)
+    prep = {"prepare": pending, "install": "One command per tool call. Read each SKILL.md before use."} if pending else {}
+    out({"status": "ok", **prep, **({"before_work": inputs} if inputs else {}), **steps, "task_id": task.id, "planned_skills": planned, "warnings": warnings,
          "brief_items": [f"{i['id']}: {i['text']}" for i in items],
          "next": "Install what you decided to take and get the missing inputs first. Then work by the method you "
                  "found, step by step: the critic checks the result against it." + decomp_hint + owed + create

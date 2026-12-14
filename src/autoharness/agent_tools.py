@@ -55,7 +55,7 @@ def _agent_mcp_servers(project) -> list[str]:
 
 def _skills_not_installed(project, task, templates: bool = True) -> list[str]:
     """The skills and MCP servers the brief's areas are covered by that are not installed (for this task, kept in
-    the project, in the user's library, or already in the agent's config): an area is covered by what is in use,
+    the project, or already in the agent's config): an area is covered by what is in use,
     not by its name. `templates` also names generated skills still left unfilled."""
     lock = task.skills_lock()
     have = set(lock) | set(project.kept()["skills"]) | {p.parent.name for p in _agent_skills(project)}
@@ -71,9 +71,11 @@ def _skills_not_installed(project, task, templates: bool = True) -> list[str]:
         if m and m["how"].lower() == "skill":
             raw_skill = m["name"].strip()
             name = raw_skill[6:] if raw_skill.lower().startswith("local:") else raw_skill.split("@")[-1]
-            if name not in have and not library.exists(name) and name not in task.info().get("planned_skills", []):
+            if name not in have and name not in task.info().get("planned_skills", []):
+                # The personal library is a source, not a directory loaded by the current agent.
+                spec = f"local:{name}" if raw_skill == name and library.exists(name) else raw_skill
                 missing.append(f"area `{m['area'].strip()}` is covered by skill `{m['name']}`, not installed: "
-                               f"`autoharness inspect skill {m['name']}`, then `autoharness add skill {m['name']}`; if it "
+                               f"`autoharness inspect skill {spec}`, then `autoharness add skill {spec}`; if it "
                                "cannot be installed or vetting rejects it, record the brief again with another "
                                "candidate from your searches for that area, or `create` a skill for it")
         elif m and m["how"].lower() == "mcp":

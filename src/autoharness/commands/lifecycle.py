@@ -179,6 +179,21 @@ def cmd_init(args, project, catalog):
         "capability no found skill covers, `create <skill-name>: <capability>` (you write that skill before "
         "producing the result), or `none: <why tools at hand cover it>`. Tools that do work stay blocked until "
         "the brief is recorded.")
+        # Headless clients can truncate the middle of long discovery responses.
+        required = evidence.requirements(catalog, task)
+        checklist = {
+            "fields": ["goal", "inputs", "expects", "constraints", "verify", "candidates", "gaps",
+                       "domains", "method"] + (["fidelity", "components", "techniques"] if required.get("media") else []),
+            "method": "describe steps, cite a page you read and include searched: <queries>",
+            "domains": "area: skill local:<name> (searched: <query>); list local:<name>: take, <reason> in candidates",
+            "retry": "autoharness brief --patch with only corrected fields",
+        }
+        if required.get("reference"):
+            checklist["reference"] = (
+                "Check the primary source against every subject and relationship in the request. "
+                "Record the source and measurable facts before creating deliverables. If incomplete, "
+                "find the missing source rather than inventing the missing parts.")
+        result = {"status": "ok", "brief_checklist": checklist, **result}
         if result.get("local"):
             result["next"] = ("`local` lists skills you saved earlier that fit this task: prefer them "
                               "(`autoharness add skill local:<name>`); their \"Facts found here\" were measured "

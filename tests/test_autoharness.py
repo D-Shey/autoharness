@@ -1827,6 +1827,8 @@ def test_agy_gate_reads_the_prompt_from_the_transcript_and_blocks_work_until_a_b
     res = agy_event(capsys, monkeypatch, tmp_path, project, invocationNum=0, transcriptPath=str(transcript))
     ctx = res["injectSteps"][0]["ephemeralMessage"]
     assert "autoharness waive c1" in ctx and "visual-reference" in ctx
+    assert "--agent agy init" in ctx and ".gemini/config/skills/autoharness" in ctx
+    assert agents.detect({"ANTIGRAVITY_CONVERSATION_ID": "c1", "GEMINI_CLI": "1"}) == "agy"
     # later model calls of the same turn add nothing
     assert agy_event(capsys, monkeypatch, tmp_path, project, invocationNum=1, transcriptPath=str(transcript)) is None
     shell = "run_command"
@@ -1847,6 +1849,8 @@ def test_agy_gate_reads_the_prompt_from_the_transcript_and_blocks_work_until_a_b
     stop_res = agy_event(capsys, monkeypatch, tmp_path, project, executionNum=1, terminationReason="NO_TOOL_CALL")
     assert stop_res["decision"] == "continue" and "autoharness teardown" in stop_res["reason"]
     brief(capsys, project)
+    # One reminder for missing required inputs, then allow preparation.
+    assert agy_tool(capsys, monkeypatch, tmp_path, project, "write_to_file", TargetFile="extract.py") == "deny"
     assert agy_tool(capsys, monkeypatch, tmp_path, project, "write_to_file") is None
     assert agy_tool(capsys, monkeypatch, tmp_path, project, "write_file", Path="x") is None
     assert agy_tool(capsys, monkeypatch, tmp_path, project, "edit_file", Path="x") is None
