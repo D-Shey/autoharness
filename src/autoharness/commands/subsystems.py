@@ -750,7 +750,8 @@ def cmd_stencil(args, project, catalog) -> int:
         )
         if task and res.get("status") == "ok" and res.get("file"):
             try:
-                evidence.add(task, Path(res["file"]), "stencil", note=f"Auto-scanned stencil from {src.name}")
+                evidence.add(task, Path(res["file"]), "stencil", note=f"Auto-scanned stencil from {src.name}",
+                             extra={"component_source": str(src.resolve())})
             except (OSError, ValueError, RuntimeError) as e:
                 if hasattr(task, "log"):
                     task.log(f"stencil evidence registration skipped: {e}")

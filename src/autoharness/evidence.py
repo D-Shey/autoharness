@@ -380,13 +380,18 @@ def add(task: Task, path: Path, kind: str, note: str = "", extra: dict | None = 
         elif slop_err:
             item["ui_slop_error"] = slop_err
             task.log(slop_err)
-        latest_stencil = next((e for e in reversed(items) if e.get("kind") == "stencil"), None)
+        candidates = [e for e in reversed(items) if e.get("kind") == "stencil"]
+        if kind == "component":
+            # Explicit source scans describe one component. Reference scans remain shared.
+            exact = [e for e in candidates if e.get("component_source") == str(path.resolve())]
+            candidates = exact or [e for e in candidates if not e.get("component_source")]
+        latest_stencil = next(iter(candidates), None)
         if latest_stencil and latest_stencil.get("file"):
             from autoharness import stencil as _stencil
             task_proj = getattr(task, "project", None)
             proj_root = task_proj.root if task_proj is not None else task.dir.parent.parent.parent
             s_chk = _stencil.check_stencil(latest_stencil["file"], dest, project_root=proj_root)
-            item["stencil_check"] = s_chk
+            item["stencil_check"] = {**s_chk, "stencil_n": latest_stencil["n"]}
             if s_chk.get("conforms") is False:
                 task.log(f"stencil check FAILED for #{item['n']}: {s_chk.get('error', 'non-conforming')}")
         item["inputs_digest"] = compute_inputs_digest([dest], extra={"kind": kind, "sha256": item["sha256"]})
@@ -856,6 +861,14 @@ def review(task: Task, diff: str, worst: str, by: str, settled: list[str] | None
             item["trend"] = [f"{r['round']}: {r['worst']}, {len(issues(r['diff']))} blocking"
                              + (f", closer than #{r['compared']['earlier']}: {r['compared']['closer']}"
                                 if r.get("compared") else "") for r in rounds]
+    if by == "critic" and item["worst"] in BLOCKING:
+        own = next((r for r in reversed(reviews) if r["by"] == "self"
+                    and r.get("result") in round_res_ns), None)
+        if own and own["worst"] not in BLOCKING:
+            item["self_assessment_gap"] = {"round": own["round"], "worst": own["worst"]}
+            item.setdefault("warnings", []).append(
+                "Self-review missed a blocking finding. Reproduce the failure on this version, "
+                "then verify the correction with the same check before resubmitting.")
     task._update_info(reviews=reviews + [item])
     task.log(f"review {item['round']} by {by} of result #{result['n']}: worst fixable {item['worst']}: {diff}")
     return item
@@ -1285,6 +1298,7 @@ def summarize_stencil_for_critic(stencil_entry: dict, check_result: dict | None 
     if check_result:
         conforms = check_result.get("conforms")
         status = "PASS" if conforms is True else "FAIL" if conforms is False else "UNKNOWN"
+        lines.append("  Structural comparison only. Judge quality independently against the brief.")
         lines.append(f"  stencil_check: {status}" + (f" — {check_result.get('error', '')}" if check_result.get("error") else ""))
     return "\n".join(lines[:max_lines])
 
@@ -1346,10 +1360,13 @@ def check_component_coverage(task: Task) -> dict[str, Any]:
         for e in info.get("evidence", [])
         if e.get("kind") == "component" and e.get("for")
     }
+    sources = runs.execution_sources(info.get("runs", []))
+    rejected = runs.rejected_links(info, sources)
     verified_fors = set()
     for component in planned:
         latest = runs.latest_for(task, component)
-        if latest and latest.get("passed") and not latest.get("trivial") and not latest.get("hollow_check"):
+        if (latest and latest.get("passed") and not latest.get("trivial") and not latest.get("hollow_check")
+                and (sources.get(latest.get("n", -1), -1), component) not in rejected):
             verified_fors.add(component)
     return {
         "planned": planned,
@@ -1459,10 +1476,13 @@ def critic_prompt(catalog, task: Task, dispute: str = "") -> dict:
         f"- evidence #{e['n']} ({Path(e['file']).name}): {e['stencil_check'].get('error', 'failed stencil check')}"
         for e in results if (e.get("stencil_check") or {}).get("conforms") is False
     ]
-    latest_stencil_check = next((e.get("stencil_check") for e in results if e.get("stencil_check")), None)
+    checks_by_stencil = {check.get("stencil_n"): check for e in results
+                         if (check := e.get("stencil_check"))}
+    if len(stencils) == 1 and None in checks_by_stencil:
+        checks_by_stencil.setdefault(stencils[0]["n"], checks_by_stencil[None])
     stencils_text = "" if not stencils else (
         "Structural stencil summary (compact structural invariants; inspect raw JSON only if stencil_check FAILED):\n"
-        + "\n".join(summarize_stencil_for_critic(s, latest_stencil_check) for s in stencils) + "\n"
+        + "\n".join(summarize_stencil_for_critic(s, checks_by_stencil.get(s["n"])) for s in stencils) + "\n"
         + (f"({stencils_omitted} earlier stencil(s) omitted)\n" if stencils_omitted else "")
         + ("Automated stencil conformance check FAILED on:\n" + "\n".join(stencil_failures) + "\n" if stencil_failures else ""))
     components, comp_omitted = latest_by_slot(info.get("evidence", []), "component")
@@ -1634,7 +1654,10 @@ the whole worse, that is a difference of its own. Then give your full list as be
                         f"- #{r['n']}" + (f" for {r['for']}" if r.get("for") else "")
                         + f" `{r['command']}`: {'passed' if r['passed'] else 'failed'}"
                         f"{'' if runs.is_fresh(r, task.project.root) is not False else ', stale'}: {r['log']}"
-                        + _skim_block(r)
+                        + (f" (cached from #{r['memoized_from']}, same execution)" if r.get("memoized_from") else "")
+                        + (f" WARNING: {r['check_warning']}" if r.get("check_warning") else "")
+                        + (f" HOLLOW: {r.get('hollow_reason')}" if r.get("hollow_check") else "")
+                        + ("" if r.get("memoized_from") else _skim_block(r))
                         for r in ran) + "\n" + RUNS_ASK)
     settled_points = [p for r in critics for p in r.get("settled", [])]
     if settled_points:

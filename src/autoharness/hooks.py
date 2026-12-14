@@ -299,7 +299,7 @@ HERE_STRING_START = re.compile(r"\A@'[ \t]*\r?\n")
 def _without_stdin(tool: str, command: str) -> str:
     """The command without the data it is fed on stdin. The data ends where the shell ends it, at the first
     closing line, and nothing may follow that line: what did would run."""
-    if tool == "Bash":
+    if tool == "Bash" and not (os.name == "nt" and HERE_STRING_START.match(command)):
         m = HEREDOC_START.search(command)
         if not m:
             return command
@@ -569,7 +569,8 @@ def _writes_records(tool: str, tool_input: dict, root: Path) -> str | None:
         return KEY_DENIED
     command = re.sub(r"\.autoharness[\\/](?:config\.json|args\.json|brief\.json|payload\.json|[^/\\]+\.(?:args|brief)\.json|scratch[\\/]\S+)", "", _shell_code(command))
     if RECORDS.search(command) and any(w.search(command) for w in SHELL_WRITES):
-        return RECORDS_DENIED
+        return (RECORDS_DENIED + " For a mixed read and write, read via autoharness status first, "
+                "then write the external report in a separate call.")
     return None
 
 
@@ -998,7 +999,9 @@ def _hook_user_prompt(data, project, catalog, sid, state, active, saved_state, f
     # with no task open, the latest message is the one that sets the next task, also after a task ended or
     # was waived: init reads it, and an older one would raise a chore to full for what that one asked
     if sid:
-        set_session_state(sid, **(saved_state | {"prompt": data.get("prompt", "")[:PROMPT_KEPT]}))
+        next_prompt = {k: v for k, v in saved_state.items()
+                       if k not in ("task_id", "input_reminder", "tokens_used", "stop_seen")}
+        set_session_state(sid, **(next_prompt | {"prompt": data.get("prompt", "")[:PROMPT_KEPT]}))
     if state in ("done", "waived"):
         return 0
     if catalog is None:

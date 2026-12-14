@@ -663,7 +663,22 @@ def show_stencil(stencil_id: str, project_root: Path) -> dict[str, Any]:
 
 
 def check_stencil(stencil_path_or_id: str | Path, target_path: Path, project_root: Path | None = None) -> dict[str, Any]:
-    """Check structural conformance of a target file against a reference stencil."""
+    """Report only the measured structural property, never an overall quality verdict."""
+    result = _compare_structure(stencil_path_or_id, target_path, project_root)
+    result["scope"] = "structural_only"
+    result["quality_assessed"] = False
+    if "convergence_score" in result:
+        result["metric"] = "grid_16x9"
+        result["threshold"] = 0.65
+    return result
+
+
+def _unmeasured(kind: str) -> dict[str, Any]:
+    return {"status": "inconclusive", "conforms": None, "type": kind,
+            "reason": "No comparable structural invariant. Verify the target independently."}
+
+
+def _compare_structure(stencil_path_or_id: str | Path, target_path: Path, project_root: Path | None) -> dict[str, Any]:
     proj = project_root or Path.cwd()
     s_path = Path(stencil_path_or_id)
     if not s_path.is_file():
@@ -710,7 +725,7 @@ def check_stencil(stencil_path_or_id: str | Path, target_path: Path, project_roo
                 "type": "raster_artifact",
                 "convergence_score": score,
             }
-        return {"status": "ok", "conforms": True, "type": "raster_artifact"}
+        return _unmeasured("raster_artifact")
 
     stencil_text = s_path.read_text("utf-8", errors="replace").strip()
     target_text = target_path.read_text("utf-8", errors="replace").strip()
@@ -730,6 +745,8 @@ def check_stencil(stencil_path_or_id: str | Path, target_path: Path, project_roo
             stencil_json = blueprint_data if blueprint_data is not None else json.loads(stencil_text)
             target_json = json.loads(target_text)
             if isinstance(stencil_json, dict) and stencil_json.get("type") == "object":
+                if not isinstance(target_json, dict):
+                    return {"status": "fail", "conforms": False, "error": "Expected a JSON object"}
                 required = set(stencil_json.get("required", []))
                 target_keys = set(target_json.keys()) if isinstance(target_json, dict) else set()
                 missing = required - target_keys
@@ -751,6 +768,8 @@ def check_stencil(stencil_path_or_id: str | Path, target_path: Path, project_roo
             target_ast = ast.parse(target_text)
             stencil_funcs = {n.name for n in ast.walk(stencil_ast) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
             target_funcs = {n.name for n in ast.walk(target_ast) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            if not stencil_funcs:
+                return _unmeasured("python_ast")
             missing_funcs = stencil_funcs - target_funcs
             if missing_funcs:
                 return {
@@ -774,7 +793,7 @@ def check_stencil(stencil_path_or_id: str | Path, target_path: Path, project_roo
                     if "dimensions" in s_data:
                         w, h = s_data["dimensions"]
                         expected_vb = f"0 0 {w} {h}"
-                        if viewbox and viewbox != expected_vb:
+                        if viewbox != expected_vb:
                             return {
                                 "status": "fail",
                                 "error": f"Target SVG viewBox '{viewbox}' does not match stencil '{expected_vb}'",
@@ -797,13 +816,15 @@ def check_stencil(stencil_path_or_id: str | Path, target_path: Path, project_roo
                                 "target_paths": len(paths),
                             },
                         }
+                    if "dimensions" in s_data:
+                        return {"status": "ok", "conforms": True, "type": "svg_viewbox"}
                 except (json.JSONDecodeError, ValueError, KeyError, TypeError):
-                    return {"status": "ok", "conforms": True, "type": "svg_viewbox"}
-            return {"status": "ok", "conforms": True, "type": "svg_viewbox"}
+                    return _unmeasured("svg_viewbox")
+            return _unmeasured("svg_viewbox")
         except Exception as e:
             return {"status": "error", "error": f"Failed to parse SVG: {e}"}
 
-    return {"status": "ok", "conforms": True, "type": "generic"}
+    return _unmeasured("generic")
 
 
 # --- Machine-Native Runtime Perception (Reticle Model) -------------------------

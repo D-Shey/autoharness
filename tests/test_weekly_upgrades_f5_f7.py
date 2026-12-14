@@ -69,8 +69,8 @@ def test_f6_harness_tax_scorecard_and_tiered_reviewer_routing(tmp_path: Path, mo
     proj, task = _setup_task(tmp_path)
     telemetry.record(tmp_path, task.id, "init", 0, 0.25)
     telemetry.record(tmp_path, task.id, "brief", 1, 0.12)
-    runs.run(task, 'python -c "assert 2 + 2 == 4"', purpose="B1")
-    runs.run(task, 'python -c "assert 2 + 2 == 4"', purpose="B2")  # memoized
+    runs.run(task, 'python -c "import sys; assert sys.version_info.major == 3"', purpose="B1")
+    runs.run(task, 'python -c "import sys; assert sys.version_info.major == 3"', purpose="B2")  # memoized
 
     scorecard = telemetry.compute_harness_tax(tmp_path, task.id)
     assert scorecard["cli_calls"] == 2

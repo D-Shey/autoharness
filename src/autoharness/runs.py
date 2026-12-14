@@ -113,6 +113,74 @@ def _is_shallow_expression(node: ast.expr) -> bool:
     return False
 
 
+def _constant_assertions(tree: ast.AST) -> set[int]:
+    """Track literal expressions in straight-line code without executing user code."""
+    found: set[int] = set()
+    bodies = (getattr(block, field, None) for block in ast.walk(tree)
+              for field in ("body", "orelse", "finalbody"))
+    for body in bodies:
+        if not isinstance(body, list) or not body:
+            continue
+        known: set[str] = set()
+        math_names: set[str] = set()
+
+        def fixed(expr: ast.expr) -> bool:
+            if isinstance(expr, ast.Constant):
+                return True
+            if isinstance(expr, ast.Name):
+                return expr.id in known
+            if isinstance(expr, (ast.List, ast.Set, ast.Tuple)):
+                return all(fixed(e) for e in expr.elts)
+            if isinstance(expr, ast.Dict):
+                return all(k is not None and fixed(k) and fixed(v) for k, v in zip(expr.keys, expr.values))
+            if isinstance(expr, (ast.Compare, ast.BinOp, ast.UnaryOp, ast.BoolOp)):
+                return all(fixed(x) for x in ast.iter_child_nodes(expr) if isinstance(x, ast.expr))
+            if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+                obj = expr.func.value
+                return (isinstance(obj, ast.Name) and obj.id in math_names
+                        and expr.func.attr in {"degrees", "radians", "sqrt", "atan2", "hypot", "fabs"}
+                        and not expr.keywords and all(fixed(x) for x in expr.args))
+            return False
+
+        for stmt in body:
+            # Unknown calls can mutate arguments or aliased state, including in an assignment.
+            if any(isinstance(n, ast.Call) and not fixed(n) for n in ast.walk(stmt)):
+                known.clear()
+                math_names.clear()
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                math_names.discard(stmt.target.id)
+                if stmt.value and fixed(stmt.value):
+                    known.add(stmt.target.id)
+                else:
+                    known.discard(stmt.target.id)
+            elif isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    name = alias.asname or alias.name.split(".")[0]
+                    known.discard(name)
+                    math_names.discard(name)
+                    if alias.name == "math":
+                        math_names.add(name)
+            elif isinstance(stmt, ast.Assign) and all(isinstance(t, ast.Name) for t in stmt.targets):
+                literal = fixed(stmt.value)
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        math_names.discard(target.id)
+                        if literal:
+                            known.add(target.id)
+                        else:
+                            known.discard(target.id)
+            elif isinstance(stmt, ast.Assert):
+                if fixed(stmt.test):
+                    found.add(id(stmt))
+            else:
+                known.clear()
+                math_names.clear()
+            if any(isinstance(n, ast.NamedExpr) for n in ast.walk(stmt)):
+                known.clear()
+                math_names.clear()
+    return found
+
+
 def _evaluate_ast_substance(tree: ast.AST, label: str) -> tuple[bool, str]:
     """Inspect AST to determine if tests contain real structural assertions."""
     assert_nodes = []
@@ -141,10 +209,16 @@ def _evaluate_ast_substance(tree: ast.AST, label: str) -> tuple[bool, str]:
     if total_checks == 0:
         return True, f"{label} contains no assertions or check statements"
 
-    shallow_count = sum(1 for n in assert_nodes if _is_shallow_expression(n.test))
+    fixed = _constant_assertions(tree)
+    shallow_count = sum(1 for n in assert_nodes if id(n) in fixed or _is_shallow_expression(n.test))
+    if fixed and shallow_count == len(assert_nodes) and not test_call_nodes:
+        return True, f"{label} contains only shallow checks or constant expressions. Compare measured output to expectations."
     if shallow_count == len(assert_nodes) and len(test_call_nodes) == 0:
         return True, f"{label} contains only shallow checks (file existence, token/key presence, or non-emptiness) without verifying structural invariants or properties"
 
+    if fixed:
+        lines = sorted(n.lineno for n in assert_nodes if id(n) in fixed)
+        return False, f"{label}: constant-only assertions at lines {lines[:10]} do not measure output"
     return False, ""
 
 
@@ -173,7 +247,7 @@ def detect_hollow_check(command: str, root: Path | None = None) -> tuple[bool, s
         except SyntaxError:
             return False, ""
 
-    tokens = [t.strip("\"'") for t in rest.split() if not t.startswith("-")]
+    tokens = [t.strip("\"'") for t in re.findall(r"""("[^"]*"|'[^']*'|[^\s]+)""", rest) if not t.startswith("-")]
     if not tokens:
         return False, ""
     script_token = tokens[0]
@@ -736,15 +810,57 @@ def has_external_path_reference(command: str, root: Path) -> bool:
     return False
 
 
+def execution_sources(items: list[dict]) -> dict[int, int]:
+    """Resolve even legacy cache chains to the run that executed the command."""
+    sources: dict[int, int] = {}
+    for item in items:
+        if "n" in item:
+            sources[item["n"]] = sources.get(item.get("memoized_from", -1), item["n"])
+    return sources
+
+
+def rejected_links(info: dict, sources: dict[int, int]) -> set[tuple[int, str]]:
+    """Apply a verdict only to the requirements reviewed for that execution."""
+    links = {r["n"]: parse_purposes(r.get("for", "")) or [""] for r in info.get("runs", []) if "n" in r}
+    rejected: set[tuple[int, str]] = set()
+    for review in info.get("reviews", []):
+        for key, verdict in review.get("runs_judged", {}).items():
+            if not str(key).isdecimal() or int(key) not in sources:
+                continue
+            n = int(key)
+            for purpose in links[n]:
+                pair = (sources[n], purpose)
+                if verdict == "does not check":
+                    rejected.add(pair)
+                elif verdict == "checks":
+                    rejected.discard(pair)
+    return rejected
+
+
+def unresolved_hollow(items: list[dict]) -> list[dict]:
+    """A substantive passing rerun supersedes weak checks for the same requirements."""
+    verified: set[str] = set()
+    unresolved: list[dict] = []
+    for item in reversed(items):
+        purposes = set(parse_purposes(item.get("for", ""))) or {""}
+        if item.get("hollow_check"):
+            if not purposes <= verified:
+                unresolved.append(item)
+        elif item.get("passed") and not item.get("trivial"):
+            verified.update(purposes)
+    return list(reversed(unresolved))
+
+
 def find_memoized_run(items: list[dict], command: str, root: Path) -> dict | None:
     """Return a prior passing non-hollow run with identical command and working-tree fingerprint."""
     if has_external_path_reference(command, root):
         return None
     fp = fingerprint(root)
     for r in reversed(items):
+        if r.get("command") != command or r.get("memoized_from"):
+            continue
         if (
-            r.get("command") == command
-            and r.get("passed") is True
+            r.get("passed") is True
             and not r.get("trivial")
             and not r.get("hollow_check")
             and r.get("fingerprint") == fp
@@ -752,6 +868,8 @@ def find_memoized_run(items: list[dict], command: str, root: Path) -> dict | Non
             and Path(r["log"]).is_file()
         ):
             return r
+        # A newer failure or changed fingerprint supersedes the older pass.
+        return None
     return None
 
 
@@ -771,13 +889,17 @@ def run(task: Task, command: str, name: str = "", purpose: str = "", timeout: fl
         with write_lock(task.project, task):
             items = task.info().get("runs", [])
             cached = find_memoized_run(items, safe_command, root)
-            if cached is not None:
+            sources = execution_sources(items)
+            rejected = rejected_links(task.info(), sources)
+            if cached is not None and not any((cached["n"], p) in rejected
+                                              for p in parse_purposes(purpose) or [""]):
                 n = len(items) + 1
                 item = {
                     "n": n, "name": name, "command": safe_command, "for": purpose,
                     "exit": 0, "passed": True, "seconds": 0.0, "log": cached["log"],
                     "fingerprint": cached["fingerprint"], "skim": cached.get("skim", ""),
                     "memoized_from": cached["n"],
+                    **({"check_warning": cached["check_warning"]} if cached.get("check_warning") else {}),
                     "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 }
                 task._update_info(runs=items + [item])
@@ -861,6 +983,8 @@ def _record(task: Task, items: list, n: int, command: str, name: str, purpose: s
            | ({"failure_capture": failure_ctx} if failure_ctx else {}) \
            | ({"failure_signature": failure_sig} if failure_sig else {}) \
            | ({"stagnation_detected": True} if stagnated else {})
+    if hollow_reason and not hollow:
+        item["check_warning"] = hollow_reason
     from autoharness import recovery
     if context := recovery.describe(command, output, root):
         item["python_context"] = context
@@ -924,6 +1048,8 @@ def problems(task: Task) -> list[str]:
     if not last["passed"]:
         return [f"the regression check failed (run #{last['n']}, exit {last['exit']}, output in {last['log']}): "
                 f"fix it and {how}"]
+    if last.get("hollow_check"):
+        return [f"run #{last['n']} is a hollow check ({last.get('hollow_reason')}): {how}"]
     if is_fresh(last, task.project.root) is False:
         return [f"the regression check (run #{last['n']}) passed on an older version of the code: {how} again"]
     return []
@@ -957,13 +1083,17 @@ def summary(task: Task) -> dict:
     judged: dict[str, str] = {}
     for r in info.get("reviews", []):
         judged |= r.get("runs_judged", {})
+    sources = execution_sources(info.get("runs", []))
+    rejected = rejected_links(info, sources)
     for r in info.get("runs", []):
         fresh = is_fresh(r, root)
-        empty = judged.get(str(r["n"])) == "does not check"
+        empty = any((sources[r["n"]], p) in rejected for p in parse_purposes(r.get("for", "")) or [""])
         critic_approved = judged.get(str(r["n"])) == "checks"
         hollow = bool(r.get("hollow_check")) and not critic_approved
         ran.append({"n": r["n"], "command": r["command"], "for": r.get("for", ""),
                     "passed": r["passed"], "code": {True: "current", False: "stale", None: "unknown"}[fresh]}
+                   | ({"memoized_from": sources[r["n"]]} if r.get("memoized_from") else {})
+                   | ({"check_warning": r["check_warning"]} if r.get("check_warning") else {})
                    | ({"not_a_check": True} if r.get("trivial") or empty else {})
                    | ({"hollow_check": True, "hollow_reason": r.get("hollow_reason", "")} if hollow else {})
                    | ({"critic": "does not check" if empty else "checks" if critic_approved else ""} if (empty or critic_approved) else {})
@@ -992,14 +1122,15 @@ def summary(task: Task) -> dict:
     for item in brief_items(info.get("brief", {})):
         targets = {item["id"]} | ({PRESERVE} if item["id"].startswith("P") else set())
         runs = [r for r in ran if targets & set(parse_purposes(r.get("for", "")))]
-        good = [r for r in runs if r["passed"] and r["code"] != "stale" and not r.get("not_a_check") and not r.get("hollow_check")]
+        good = [r for r in runs[-1:] if r["passed"] and r["code"] != "stale" and not r.get("not_a_check") and not r.get("hollow_check")]
         items.append({"id": item["id"], "text": item["text"],
                       "run": f"run #{good[-1]['n']} passed" if good else
                              f"run #{runs[-1]['n']} {_why_not(runs[-1])}" if runs else "",
                       "critic": coverage.get(item["id"], "")})
     unchecked = [i["id"] for i in items if not i["run"].endswith("passed") and i["critic"] != "met"]
     from autoharness import context_pruning
-    return {"ran": ran, "pruned_runs": context_pruning.prune_stale_runs(ran),
+    return {"ran": ran, "executions": len(set(sources.values())), "cache_hits": len(ran) - len(set(sources.values())),
+            "pruned_runs": context_pruning.prune_stale_runs(ran),
             "critic": critics, "reported_only": reported, "brief_items": items,
             "unchecked_items": unchecked,
             "unrequested": next((r["unrequested"] for r in reversed(info.get("reviews", []))

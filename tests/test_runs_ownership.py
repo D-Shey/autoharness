@@ -136,10 +136,14 @@ def test_preserve_needs_a_fresh_passing_regression_run_before_teardown(project, 
     code, res = ah(capsys, project, "teardown")
     assert code == 1 and any("failed" in p for p in res["problems"])
     ah(capsys, project, "verify", "run", OK, "--for", "preserve")
+    code, res = ah(capsys, project, "teardown")
+    assert code == 1 and any("hollow check" in p for p in res["problems"])
+    regression = f'{PY} -c "import json; assert json.loads(json.dumps([42])) == [42]"'
+    ah(capsys, project, "verify", "run", regression, "--for", "preserve")
     (project.root / "a.py").write_text("x = 5\n", "utf-8")
     code, res = ah(capsys, project, "teardown")
     assert code == 1 and any("older version" in p for p in res["problems"])
-    ah(capsys, project, "verify", "run", OK, "--for", "preserve")
+    ah(capsys, project, "verify", "run", regression, "--for", "preserve")
     code, res = ah(capsys, project, "teardown")
     assert code == 1 and res["status"] == "lessons"
     assert any("check for preserve failed 1 time(s) before" in line for line in res["lessons"])

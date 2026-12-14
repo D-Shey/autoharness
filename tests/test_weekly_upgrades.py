@@ -34,7 +34,7 @@ def _setup_task(tmp_path: Path, brief_overrides: dict | None = None):
 
 def test_c1_multi_target_for_and_fail_closed_memoization(tmp_path: Path):
     _, task = _setup_task(tmp_path)
-    r1 = runs.run(task, 'python -c "assert 2 + 2 == 4"', purpose="B1,B2")
+    r1 = runs.run(task, 'python -c "import sys; assert sys.version_info.major == 3"', purpose="B1,B2")
     assert r1["passed"] is True
     assert runs.parse_purposes("b1, B2, preserve") == ["b1", "B2", "preserve"]
 
@@ -44,7 +44,7 @@ def test_c1_multi_target_for_and_fail_closed_memoization(tmp_path: Path):
     assert by_id["B2"]["run"].endswith("passed")
 
     # Identical command & tree_state hits memoization cache
-    r2 = runs.run(task, 'python -c "assert 2 + 2 == 4"', purpose="B1")
+    r2 = runs.run(task, 'python -c "import sys; assert sys.version_info.major == 3"', purpose="B1")
     assert r2.get("memoized_from") == r1["n"]
     assert r2["seconds"] == 0.0
 

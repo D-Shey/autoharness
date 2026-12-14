@@ -55,7 +55,9 @@ def cmd_init(args, project, catalog):
         raise HarnessError("use either --profile or --mode, not both")
     # the user's own words too: an agent may pass init a summary that drops what the task needs ("browser")
     sid = agents.session_id(agent=project.agent_name)
-    prompt = session_state(sid).get("prompt", "") if sid else ""
+    session = session_state(sid) if sid else {}
+    # An attached prompt belongs to that task. A fresh UserPromptSubmit detaches it.
+    prompt = "" if session.get("task_id") else session.get("prompt", "")
     about = "\n".join(t for t in (args.task, prompt) if t)
     classified = catalog.classify(about)
     # --profile is the older spelling of the same levels
@@ -480,9 +482,13 @@ def cmd_verify(args, project, catalog):
         if changed and item["passed"]:
             item["check_changed"] = changed
         comp_hint = ""
-        if item["passed"] and purpose and purpose.startswith("C"):
+        if item["passed"] and not item.get("hollow_check") and purpose and purpose.startswith("C"):
             comp_hint = f" Component {purpose} verified (exit 0): record with `autoharness evidence add <file> --kind component --for {purpose}`."
         warnings = []
+        if origin := item.get("memoized_from"):
+            warnings.append(f"Reused run #{origin}. This adds a requirement link, not an independent execution.")
+        if item.get("check_warning"):
+            warnings.append(item["check_warning"])
         if item.get("hollow_check"):
             warnings.append(f"hollow check: {item.get('hollow_reason')}")
         if item.get("stagnation_detected"):
@@ -497,7 +503,7 @@ def cmd_verify(args, project, catalog):
             "next": (f"The check {changed}: teardown shows this; tell the user why the check changed. "
                      if changed and item["passed"] else "")
                     + comp_hint + hollow_hint + stag_hint
-                    + (" Recorded as checked on the current code. An edit to the code makes this run stale: run it "
+                    + ("" if item.get("hollow_check") and item["passed"] else " Recorded as checked on the current code. An edit to the code makes this run stale: run it "
                        "again after your last change." if item["passed"] else
                        f"The check failed (exit {item['exit']}); the whole output is in {item['log']}. Fix the "
                        "cause and run it again.")}

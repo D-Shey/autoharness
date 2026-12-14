@@ -206,7 +206,7 @@ def cmd_review(args, project, catalog):
             if last_res and last_res.get("hollow"):
                 why_h = (last_res.get("hollow_details") or {}).get("reason", "artifact is primitive/hollow")
                 raise HarnessError(f"cannot record self-review with --worst none: result #{last_res['n']} is hollow ({why_h}). Substantive work is required before declaring the result finished.")
-            hollow_runs = [r for r in task.info().get("runs", []) if r.get("hollow_check")]
+            hollow_runs = runs.unresolved_hollow(task.info().get("runs", []))
             if hollow_runs:
                 last_h = hollow_runs[-1]
                 raise HarnessError(f"cannot record self-review with --worst none: run #{last_h['n']} for {last_h.get('for', '?')} is a hollow check ({last_h.get('hollow_reason')}). Write substantive tests before claiming zero defects.")
@@ -319,6 +319,8 @@ def cmd_review(args, project, catalog):
     if empty := [f"#{n}" for n, v in item.get("runs_judged", {}).items() if v == "does not check"]:
         nxt = (f"The critic finds that run(s) {', '.join(empty)} do not check their item: they no longer count "
                "for it. Write a check that would fail if the item were not met, and `verify run` it. " + nxt)
+    if item.get("self_assessment_gap"):
+        nxt = item["warnings"][-1] + " " + nxt
     if item.get("unrequested"):
         nxt += (" The critic lists work the brief did not ask for (`unrequested`): keep what serves the quality "
                 "bar and tell the user about it; drop only what breaks it, a constraint, or behaviour no one asked "

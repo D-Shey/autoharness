@@ -145,6 +145,7 @@ def compute_harness_tax(root: Path, task_id: str) -> dict[str, Any]:
         "cli_seconds": cli_seconds,
         "verify_runs": verify_runs,
         "memoized_runs": memoized_runs,
+        "executed_runs": verify_runs - memoized_runs,
         "critic_rounds": critic_rounds,
         "est_prompt_tokens": prompt_bytes // 4,
     }
