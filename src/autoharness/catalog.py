@@ -68,3 +68,25 @@ class Catalog:
                 hits.append((cap, matched))
         hits.sort(key=lambda h: len(h[1]), reverse=True)
         return hits
+
+
+_LOCAL_SCOPE = re.compile(
+    r"\b(?:local files only|only local files|offline only|no network(?: access)?|"
+    r"without network|without internet|только локальн\w* файл\w*|без доступа к сети|без интернета)\b", re.I)
+_EXTERNAL_WORK = re.compile(
+    r"\b(?:latest|online|web search|browse|search the web|external sources|current documentation|"
+    r"production|deploy|security|credentials|в интернете|актуальн\w*|безопасност\w*)\b", re.I)
+
+
+def local_preparation(task: str, classified: list[tuple[Capability, list[str]]]) -> bool:
+    """Offer a shorter brief only for explicitly bounded work with no specialist gates."""
+    if not _LOCAL_SCOPE.search(task) or URL.search(task) or _EXTERNAL_WORK.search(task):
+        return False
+    for cap, hits in classified:
+        if cap.requires or cap.interactive:
+            return False
+        if cap.name == "library-docs" and hits == ["docs"] and re.search(r"\bdocs[/\\]", task, re.I):
+            continue
+        if cap.name not in {"debugging", "testing"}:
+            return False
+    return True

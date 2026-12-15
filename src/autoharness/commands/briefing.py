@@ -204,7 +204,7 @@ _BRIEF_ALL_FIELDS = _BRIEF_REQUIRED_FIELDS + (
 )
 
 
-def _merge_brief_draft(args, task) -> None:
+def _merge_brief_draft(args, task) -> bool:
     """Save non-None brief fields to brief.draft.json atomically; when --patch is set, merge missing fields."""
     import json
     from autoharness import transactions
@@ -233,17 +233,27 @@ def _merge_brief_draft(args, task) -> None:
             transactions.atomic_write(draft_path, json.dumps(updated, ensure_ascii=False, indent=2).encode("utf-8"))
         except OSError:
             pass
+    info = task.info()
+    local = (info.get("preparation") == "local" and not info.get("capabilities")
+             and all(getattr(args, field, None) is None for field in ("domains", "candidates", "gaps")))
+    if local:
+        args.domains = "local"
+        args.candidates = "local inputs and available tools"
+        args.gaps = "none: local tools only"
     missing = [f"--{f}" for f in _BRIEF_REQUIRED_FIELDS if getattr(args, f, None) is None]
     if missing:
         if not getattr(args, "patch", False):
+            if info.get("preparation") == "local":
+                raise HarnessError(f"missing {', '.join(missing)}; use brief --patch with these fields")
             raise SystemExit(2)
         raise HarnessError(f"brief --patch is missing {', '.join(missing)}")
+    return local
 
 
 def cmd_brief(args, project, catalog):
     from autoharness import verification
     task = project.task()
-    _merge_brief_draft(args, task)
+    local = _merge_brief_draft(args, task)
     issues: list[dict[str, str]] = []
     def issue(field: str, message: str, fix: str) -> None:
         issues.append({"id": "brief." + field, "field": field, "reason": message, "fix": fix})
@@ -258,10 +268,19 @@ def cmd_brief(args, project, catalog):
     except HarnessError as exc:
         issue("constraints", str(exc), "quote only a user restriction or use none")
     method = args.method.strip()
-    if "searched:" not in method.lower() or not (SOURCE.search(method)
-                                                 or re.search(r"nothing usable", method, re.IGNORECASE)):
+    if local:
+        for field in ("goal", "inputs", "method", "constraints", "verify"):
+            if field == "verify" and args.verify_template:
+                continue
+            if not (getattr(args, field, "") or "").strip():
+                issue(field, f"--{field} cannot be empty", "describe the local work")
+    elif "searched:" not in method.lower() or not (SOURCE.search(method)
+                                                  or re.search(r"nothing usable", method, re.IGNORECASE)):
         issue("method", "--method must describe the method, its source and searched: <queries>",
               "give a source URL or nothing usable; searched: <queries>")
+    expects = args.expects.strip()
+    if not EXPECTS_ITEM.search(expects) and not re.match(r"none\s*:\s*\S", expects, re.IGNORECASE):
+        issue("expects", EXPECTS_HOW, "choice: pick - reason; or none: reason")
     if issues:
         counts = dict(task.info().get("brief_corrections", {}))
         for failure in issues:
@@ -290,7 +309,7 @@ def cmd_brief(args, project, catalog):
                 "query": d["query"],
                 "results": [r["name"] if isinstance(r, dict) else str(r) for r in d.get("results", [])],
             })
-    domains = cli_ref("_check_domains", _check_domains)(args.domains, planned, args.candidates,
+    domains = "local" if local else cli_ref("_check_domains", _check_domains)(args.domains, planned, args.candidates,
                                                         all_searches,
                                                         [b.name for b in agents.builtin_mcp(project.agent.name)], kept,
                                                         [p.parent.name for p in _agent_skills(project)],
@@ -340,9 +359,6 @@ def cmd_brief(args, project, catalog):
                 "Run `autoharness stencil scan refs/<file>` to extract geometric landmarks, contours, and "
                 "structural invariants into .autoharness/stencils/ before recording the brief."
             )
-    expects = args.expects.strip()
-    if not EXPECTS_ITEM.search(expects) and not re.match(r"none\s*:\s*\S", expects, re.IGNORECASE):
-        raise HarnessError(EXPECTS_HOW)
     bounds_raw = (getattr(args, "bounds", None) or "").strip()
     assumptions_raw = (getattr(args, "assumptions", None) or "").strip()
     bounds_spec = {}
@@ -372,7 +388,7 @@ def cmd_brief(args, project, catalog):
         from autoharness import truth
         truth.record_assumptions(project.root, task.id, assumption_list)
     task._update_info(planned_skills=planned)
-    warnings = [] if task.discovery_ran() else [
+    warnings = [] if local or task.discovery_ran() else [
         "no search ran for this task; run `autoharness search skill|mcp \"<query>\"` before deciding nothing fits"]
     warnings += [w for e in domains.split(";") if (m := DOMAIN.match(e.strip())) and m["how"].lower() == "create"
                  and (w := vague.hollow_create(m["area"], m["name"], m["query"]))]
@@ -399,17 +415,21 @@ def cmd_brief(args, project, catalog):
                    "before full assembly. Do not attempt a monolithic build in one pass." if getattr(args, "components", None) else "")
     items = runs.brief_items(task.info()["brief"])
     components = [i["id"] for i in items if i["id"].startswith("C")]
-    steps = ({"before_result": {"components": components,
+    steps: dict[str, object] = ({"before_result": {"components": components,
               "per_component": "Build separately, inspect against actual inputs, record component evidence "
                                "and a meaningful passing verify run for each ID before integrating."}}
              if components else {})
     pending = _skills_not_installed(project, task, templates=False)
     inputs = evidence.needs_facts(catalog, task)
     prep = {"prepare": pending, "install": "One command per tool call. Read each SKILL.md before use."} if pending else {}
+    if local:
+        steps["review_policy"] = "required" if need.get("critic") else "optional unless project or user requires it"
     out({"status": "ok", **prep, **({"before_work": inputs} if inputs else {}), **steps, "task_id": task.id, "planned_skills": planned, "warnings": warnings,
          "brief_items": [f"{i['id']}: {i['text']}" for i in items],
-         "next": "Install what you decided to take and get the missing inputs first. Then work by the method you "
-                 "found, step by step: the critic checks the result against it." + decomp_hint + owed + create
+         "next": ("Use the local inputs. Verify each declared component, then assemble the first runnable result "
+                  "before polishing. Follow review_policy." if local else
+                  "Install what you decided to take and get the missing inputs first. Then work by the method you "
+                  "found, step by step: the critic checks the result against it.") + decomp_hint + owed + create
                  + " Then do the work and verify it the way the brief says: a check that is a command (tests, a "
                    "build, a script) runs through `autoharness verify run \"<command>\" --for <brief item, e.g. B1>`, "
                    "so it counts as checked, not as reported. Teardown refuses while a planned "

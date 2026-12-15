@@ -141,6 +141,17 @@ CLAIMS = ("In your reviews, claim only what you ran or read: a check you did not
           "passed.")
 
 
+def assembly_hint(task: Task) -> str:
+    """Surface the transition on either the last check or the last artifact."""
+    if latest(task, "result"):
+        return ""
+    coverage = check_component_coverage(task)
+    if coverage["planned"] and not coverage["missing_evidence"] and not coverage["unverified"]:
+        return ("All declared components have evidence and passing checks. Assemble the first working result now, "
+                "run integrated checks with `autoharness verify run` and record result evidence before polishing.")
+    return ""
+
+
 def self_review_hint(task: Task) -> str:
     """What the author reads before `review --by self`."""
     return ("Review this result: record your own pass with `autoharness review --by self ...`, then get an "

@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from autoharness import agents, config, evidence, followups, journal, lessons, library, recipes, runs
+from autoharness.catalog import local_preparation
 from autoharness.commands.briefing import _mcp_not_used, _skills_not_installed
 from autoharness.commands.common import cli_ref, out
 from autoharness.commands.discovery import (REJECTED_NEXT, discover, local_skills, recipe_queries,
@@ -165,7 +166,12 @@ def cmd_init(args, project, catalog):
                 if rec := lessons.record(kind, item["name"]):   # earlier tasks only, before this offer counts
                     item["record"] = rec
                 lessons.bump(kind, item["name"], "offered")
-        if should_skip_remote_discovery(classified, result.get("local", []), builtin):
+        local_only = (selected == "full" and decision["recommended"] != "reviewed"
+                      and local_preparation(about, classified))
+        if local_only:
+            task._update_info(preparation="local")
+            discovered = [{"skipped": "explicit local scope: inspect supplied inputs and available tools"}]
+        elif should_skip_remote_discovery(classified, result.get("local", []), builtin):
             discovered = [{"skipped": "covered locally (use `autoharness search` for remote options)"}]
         else:
             discovered = cli_ref("discover", discover)(catalog, about, recipe_queries(matches))
@@ -190,6 +196,19 @@ def cmd_init(args, project, catalog):
             "domains": "area: skill local:<name> (searched: <query>); list local:<name>: take, <reason> in candidates",
             "retry": "autoharness brief --patch with only corrected fields",
         }
+        checklist["expects"] = "choice: pick - reason; or none: why the request settles all choices"
+        checklist["constraints"] = "short verbatim restrictions separated by ; or none"
+        if local_only:
+            result.pop("all_capabilities")
+            checklist.pop("domains")
+            checklist.update({
+                "preparation": "local",
+                "fields": ["goal", "inputs", "expects", "constraints", "method", "verify"],
+                "method": "describe steps using the supplied inputs and available tools; no web search needed",
+            })
+            result["next"] = (
+                "Use the six brief_checklist fields. Omit domains, candidates and gaps together for local work. "
+                "If you need extra tools use the full discovery and brief flow.")
         if required.get("reference"):
             checklist["reference"] = (
                 "Check the primary source against every subject and relationship in the request. "
@@ -202,7 +221,7 @@ def cmd_init(args, project, catalog):
                               "on another project: re-check them before relying on them. " + result["next"])
         if rejected:
             result["next"] = REJECTED_NEXT + result["next"]
-    if mode == "full" and not result["suggested"]:
+    if mode == "full" and "all_capabilities" in result and not result["suggested"]:
         result["next"] = "No keyword hints: pick capabilities from all_capabilities yourself. " + result["next"]
     if known := lessons.relevant(args.task):
         result["insights"] = known
@@ -327,7 +346,7 @@ def cmd_teardown(args, project, catalog):
                        "is reusable, run teardown again and say why to the user."})
         return 1
     warnings += blocking + skill_warnings
-    if not task.discovery_ran():
+    if not task.discovery_ran() and info.get("preparation") != "local":
         warnings.append("no discovery ran: no skill or MCP search was made for this task")
     if not info.get("brief"):
         warnings.append("no brief recorded: goal, missing inputs, constraints and verification were never written down")
@@ -483,7 +502,7 @@ def cmd_verify(args, project, catalog):
             item["check_changed"] = changed
         comp_hint = ""
         if item["passed"] and not item.get("hollow_check") and purpose and purpose.startswith("C"):
-            comp_hint = f" Component {purpose} verified (exit 0): record with `autoharness evidence add <file> --kind component --for {purpose}`."
+            comp_hint = evidence.assembly_hint(task) or f" Component {purpose} verified (exit 0): record with `autoharness evidence add <file> --kind component --for {purpose}`."
         warnings = []
         if origin := item.get("memoized_from"):
             warnings.append(f"Reused run #{origin}. This adds a requirement link, not an independent execution.")

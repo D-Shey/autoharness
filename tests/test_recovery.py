@@ -85,10 +85,10 @@ def test_multiple_errors_and_patch(tmp_path, capsys):
         == 1
     )
     issues = json.loads(capsys.readouterr().out)["issues"]
-    assert {i["id"] for i in issues} == {"brief.constraints", "brief.gaps"}
+    assert {i["id"] for i in issues} == {"brief.constraints", "brief.gaps", "brief.expects"}
     assert cli.main(args + ["--patch", "--constraints", "none"]) == 1
     assert [i["id"] for i in json.loads(capsys.readouterr().out)["issues"]] == [
-        "brief.gaps"
+        "brief.gaps", "brief.expects"
     ]
 
 

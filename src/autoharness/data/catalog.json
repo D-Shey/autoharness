@@ -11,6 +11,7 @@
     },
     "browser-devtools": {
       "description": "Inspect network, console, performance traces of a live page.",
+      "exclude": ["no network", "without network"],
       "keywords": ["devtools", "network", "console", "performance", "lighthouse", "core web vitals", "500", "request"],
       "mcp": ["chrome-devtools"],
       "skills": [],
@@ -95,6 +96,7 @@
     "visual-reference": {
       "description": "Find and study reference images of the real subject (a film still, product, place or brand) before drawing or designing it: note composition, scale, camera angle and palette.",
       "keywords": ["movie", "film", "scene", "poster", "reference", "pixel"],
+      "exclude": ["cross reference", "API reference", "command reference", "language reference", "reference documentation", "reference implementation", "reference manual", "reference count", "circular reference", "foreign key reference", "null reference"],
       "mcp": ["playwright"],
       "skills": [],
       "search": ["reference images", "image search"],

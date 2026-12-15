@@ -60,10 +60,14 @@ def cmd_evidence(args, project, catalog):
         raise HarnessError("prepare before the first result or component: the skills the brief creates hold the know-how the "
                            "work is built on, from the sources you read. " + "; ".join(unready))
     feedback = _component_feedback(task) if args.action == "diff" or args.kind == "result" else {}
+    local_review = (task.info().get("brief", {}).get("domains") == "local"
+                    and not evidence.requirements(catalog, task).get("critic"))
+    review_hint = ("Verify the integrated result and review it against the brief. Independent review is optional "
+                   "unless required by the user or project. " + evidence.CLAIMS if local_review else "")
     if args.action == "diff":
         item = evidence.add_diff(task, project.root, args.base, args.note or "")
         out({"status": "ok", **feedback, "evidence": item,
-             "next": "Recorded as a new version of the whole result: the critic sees the latest diff, not earlier "
+             "next": review_hint or "Recorded as a new version of the whole result: the critic sees the latest diff, not earlier "
                      "ones. " + evidence.self_review_hint(task)})
         return 0
     if not args.file or not args.kind:
@@ -87,10 +91,14 @@ def cmd_evidence(args, project, catalog):
            + evidence.reliability(task)
            if first else
            evidence.self_review_hint(task))
+    if args.kind == "component":
+        nxt = evidence.assembly_hint(task) or nxt
     if item.get("closeup"):
         nxt = (f"Recorded as a close-up or part of result #{item['closeup']}: the critic sees it with that whole "
                "result. If it is a new version of the whole, add it again without --closeup"
                + (", at the full size" if item.get("media") == "image" else "") + ". " + nxt)
+    elif args.kind == "result" and review_hint:
+        nxt = review_hint
     elif args.kind == "result":
         nxt = ("Recorded as a new version of the whole result: the critic judges the latest version of each sort "
                "of result and the close-ups or parts added after it with `--closeup`"

@@ -1018,7 +1018,7 @@ def _hook_user_prompt(data, project, catalog, sid, state, active, saved_state, f
         ctx = ("This is Antigravity CLI (agy). Use ~/.gemini/config/skills/autoharness/SKILL.md "
                "and `autoharness --agent agy init` with the exact request, including every constraint. "
                "If another skills directory suggests --agent gemini, use agy for this session. "
-               "Use built-in search before the brief. Defer shell downloads until after the brief. "
+               "Follow brief_checklist. Skip web research for local preparation. Otherwise use built-in search before the brief. Defer shell downloads until after the brief. "
                "When the task requires a reference, inspect the original before deciding details. "
                "Check that it covers all requested entities and relationships. Record reference and facts "
                "before implementation. Test components separately. Read the actual verdict of a running "

@@ -72,6 +72,17 @@ no install at all (web search, a browser, a headless render you already have).
 
 ## 2. Discover (full)
 
+**Check `brief_checklist.preparation` first.** For `local`, skip remote discovery, web research
+and installation. Inspect the inputs and existing tools. Run `autoharness brief` with
+`--goal --inputs --expects --constraints --method --verify` and any required project fields.
+Use a short verbatim constraint and explain the local method. Omit domains, candidates and gaps
+together. If a capability is missing, use the standard discovery and brief below.
+Otherwise go directly to section 5. Follow the returned `review_policy` and project instructions.
+When independent review is optional, run meaningful integrated checks and self-review before teardown.
+For a required review start one round on a working result and wait for its verdict before retrying.
+
+**Standard preparation**
+
 `init` already searched: read every entry in `discovered`, and reuse a matching recipe
 (`autoharness recipe show <name>`, score above ~0.3). `rejected_before` names candidates earlier
 tasks skipped or removed, with why: pass over them unless the reason does not apply. Where that falls short:
@@ -187,12 +198,12 @@ result (`autoharness evidence add <file> --kind facts`); the critic checks the r
 2. Build it in isolation (e.g. `officer_k.svg`, `auth_token.py`).
 3. Visually inspect or test it alone. Record it with `autoharness evidence add <file> --kind component --for C1`.
 4. If a component looks flawed or tests fail, change the paradigm immediately: do not micro-tweak broken abstractions or geometry in-place. Pivot to a different representation, isolate the failure, and rebuild.
-5. **Programmatic assembly, no manual copy-paste duplication.** Assemble verified components into the integrated system using modular imports, composition functions, or dedicated build pipelines (`import`, `<use xlink:href="...">`, modular templates). Avoid retyping or copy-pasting monolithic string blobs where regressions and stale geometry hide.
+5. Assemble the first working result as soon as the isolated checks pass. Polish after integration. **Programmatic assembly, no manual copy-paste duplication.** Assemble verified components into the integrated system using modular imports, composition functions, or dedicated build pipelines (`import`, `<use xlink:href="...">`, modular templates). Avoid retyping or copy-pasting monolithic string blobs where regressions and stale geometry hide.
 6. Only once all individual components are verified and assembled, verify the integrated base (`autoharness verify run "<command>" --for B1`) and record (`autoharness evidence add <file> --kind result`).
 
 **Resist LLM defaults and training biases.** Models naturally gravitate towards symmetric 2D flat templates, generic stubs and standard boilerplate. When matching a real reference, discard default memory shortcuts: construct geometry, anatomy and architecture directly from authentic domain principles (e.g. 3/4 perspective planes, foreshortening, anatomical landmarks, structural framing).
 
-**Syntactic checks vs Semantic expertise.** Programmatic tests (`verify run`) check formal invariants (types, schema, exit code, pixel bounds, syntax). The independent critic (`autoharness critic`) evaluates deep semantic fidelity, architecture, and aesthetic nuance against facts and references. A passing exit 0 test is not enough on its own: both formal checks and critic review are essential.
+**Syntactic checks vs Semantic expertise.** Programmatic tests (`verify run`) check formal invariants (types, schema, exit code, pixel bounds, syntax). The independent critic (`autoharness critic`) evaluates deep semantic fidelity, architecture, and aesthetic nuance against facts and references. A passing exit 0 test is not enough on its own: follow the review policy for this task.
 
 **Visual feedback loop.** In visual or layout tasks, never write hundreds of coordinate numbers blindly. Render the component to an image and inspect it with your eyes at each milestone before proceeding to the next layer.
 
@@ -203,6 +214,8 @@ now and do not drop it: `autoharness followup add "<what, where>"`. `init` shows
 close one a task settles with `autoharness followup done <id> --note "..."`.
 
 ## 6. Finish
+
+Use the independent review commands below when required by the task, user or project, or when significant uncertainty remains.
 
 1. **Verify against the quality bar and keep the evidence** (light mode: verify, then teardown).
 
