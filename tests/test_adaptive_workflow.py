@@ -54,10 +54,16 @@ def test_local_brief_keeps_checks(tmp_path, monkeypatch, capsys):
     record = args + ["evidence", "add", str(artifact), "--kind", "result"]
     assert cli.main(record) == 0
     assert "optional" in json.loads(capsys.readouterr().out)["next"]
+    review = args + ["review", "--by", "self", "--diff", "R1: parser preserves valid values", "--worst", "none"]
+    assert cli.main(review) == 0
+    hint = json.loads(capsys.readouterr().out)["next"]
+    assert "autoharness teardown" in hint and "Confirm with an independent critic" not in hint
     assert result["review_policy"].startswith("optional")
     assert cli.main(args + brief + ["--verify", "pytest", "--review", "critic"]) == 0
     assert json.loads(capsys.readouterr().out)["review_policy"] == "required"
     assert cli.main(record) == 0
+    assert "autoharness critic" in json.loads(capsys.readouterr().out)["next"]
+    assert cli.main(review) == 0
     assert "autoharness critic" in json.loads(capsys.readouterr().out)["next"]
 
 

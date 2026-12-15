@@ -28,6 +28,15 @@ def _component_feedback(task: Task) -> dict:
     return {}
 
 
+def _optional_local_review(task: Task, catalog) -> bool:
+    info = task.info()
+    return (info.get("brief", {}).get("domains") == "local"
+            and not evidence.requirements(catalog, task).get("critic")
+            and not any(r["by"] == "critic" for r in info.get("reviews", []))
+            and not any(a["kind"] == "critic" and not a.get("used") and not a.get("retired")
+                        for a in info.get("answer_ids", {}).values()))
+
+
 def cmd_evidence(args, project, catalog):
     task = project.task()
     if args.action == "list":
@@ -60,8 +69,7 @@ def cmd_evidence(args, project, catalog):
         raise HarnessError("prepare before the first result or component: the skills the brief creates hold the know-how the "
                            "work is built on, from the sources you read. " + "; ".join(unready))
     feedback = _component_feedback(task) if args.action == "diff" or args.kind == "result" else {}
-    local_review = (task.info().get("brief", {}).get("domains") == "local"
-                    and not evidence.requirements(catalog, task).get("critic"))
+    local_review = _optional_local_review(task, catalog)
     review_hint = ("Verify the integrated result and review it against the brief. Independent review is optional "
                    "unless required by the user or project. " + evidence.CLAIMS if local_review else "")
     if args.action == "diff":
@@ -316,6 +324,9 @@ def cmd_review(args, project, catalog):
                + "Fix the blocker and major differences first, produce the result again, `evidence add` it (plus "
                "close-ups of the parts in question), and review again. If you believe a critic point is wrong, "
                "do not drop it yourself: add a close-up and run `autoharness critic --dispute \"<the point>\"`.")
+    elif item["by"] == "self" and _optional_local_review(task, catalog):
+        nxt = ("Independent review is optional unless the user or project requires it. "
+               "When verification is complete and no issues remain, run `autoharness teardown`.")
     else:
         nxt = ("No blocker or major difference is fixable in this review."
                + ("" if item["by"] == "critic" else " Confirm with an independent critic: `autoharness critic`."))

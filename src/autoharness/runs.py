@@ -692,6 +692,25 @@ def _drain_capped(stream, limit: int) -> bytes:
     return bytes(head) + note + bytes(tail)
 
 
+# cmd.exe toggles its quote state even at a backslash-escaped quote. This can
+# redirect a Python comparison into a file and turn a failing assertion green.
+# It can also stop at the first newline before the check runs.
+# Only bypass the shell for one complete Python invocation, with no trailing
+# pipeline, redirection or second command. Pass the original Windows argv text.
+_WINDOWS_INLINE_PYTHON = re.compile(
+    r'(?P<exe>"(?:[^"\r\n]*[\\/])?(?:python3?|py)(?:\.exe)?"|'
+    r'(?:[^\s"&|<>^%]*[\\/])?(?:python3?|py)(?:\.exe)?)'
+    r'(?:\s+-(?:[A-Za-z0-9.]+|X\s+[\w=.]+))*\s+-c\s+"(?:[^"\\]|\\.)*"',
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _direct_python_check(command: str) -> re.Match[str] | None:
+    if os.name == "nt" and any(marker in command for marker in (r'\"', "\n", "\r")):
+        return _WINDOWS_INLINE_PYTHON.fullmatch(command.strip())
+    return None
+
+
 def _run_shell_command(command: str, cwd: Path, timeout: float,
                        memory_limit: int | None = None) -> tuple[int | None, bytes, bool]:
     """Execute `command` in its own process group/job and reap the tree on exit, timeout, or parent death.
@@ -710,6 +729,15 @@ def _run_shell_command(command: str, cwd: Path, timeout: float,
     }
     suspended = False
     if os.name == "nt":
+        if direct := _direct_python_check(command):
+            # With shell=False Windows resolves relative programs from the parent
+            # process directory, which may differ from the project being checked.
+            exe = direct["exe"].strip('"')
+            if "/" in exe or "\\" in exe:
+                path = cwd / exe
+                popen_kw["executable"] = str(path if path.suffix else path.with_suffix(".exe"))
+            popen_kw["shell"] = False
+            command = command.strip()
         popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) | _CREATE_SUSPENDED
         suspended = True
         if memory_limit is None:
@@ -853,7 +881,8 @@ def unresolved_hollow(items: list[dict]) -> list[dict]:
 
 def find_memoized_run(items: list[dict], command: str, root: Path) -> dict | None:
     """Return a prior passing non-hollow run with identical command and working-tree fingerprint."""
-    if has_external_path_reference(command, root):
+    # Older Windows runs of these commands may have stopped before their assertions.
+    if _direct_python_check(command) or has_external_path_reference(command, root):
         return None
     fp = fingerprint(root)
     for r in reversed(items):
