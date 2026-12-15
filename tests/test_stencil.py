@@ -254,3 +254,23 @@ def test_evidence_reference_auto_scans_stencil(tmp_path):
     stencils_dir = proj_dir / ".autoharness" / "stencils"
     assert any(f.name.endswith(".json") for f in stencils_dir.glob("*.json"))
 
+
+
+def test_ast_skeleton_roundtrips_literal_docstrings():
+    import ast
+    doc = r'C:\Users\example """' + "\nsecond line"
+    code = f"class C:\n    {doc!r}\n    def run(self):\n        {doc!r}\n\ndef f():\n    {doc!r}\n"
+    tree = ast.parse(stencil.extract_python_ast_skeleton(code))
+    cls, func = tree.body
+    for node in (cls, cls.body[1], func):
+        assert ast.get_docstring(node) == doc
+
+
+def test_ast_skeleton_parses_actual_hooks_docstrings():
+    import ast
+    import inspect
+    from autoharness import hooks
+    source = Path(hooks.__file__).read_text(encoding="utf-8")
+    skeleton = ast.parse(stencil.extract_python_ast_skeleton(source))
+    extracted = {node.name: ast.get_docstring(node) for node in skeleton.body if isinstance(node, ast.FunctionDef)}
+    assert extracted["hook_command"] == inspect.cleandoc(hooks.hook_command.__doc__)

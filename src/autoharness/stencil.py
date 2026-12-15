@@ -62,7 +62,7 @@ def extract_python_ast_skeleton(code: str) -> str:
             lines.append(f"{prefix}{node.name}({args}){returns}:")
             doc = ast.get_docstring(node)
             if doc:
-                lines.append(f'    """{doc}"""')
+                lines.append(f'    {doc!r}')
             lines.append("    ...")
             lines.append("")
         elif isinstance(node, ast.ClassDef):
@@ -70,7 +70,7 @@ def extract_python_ast_skeleton(code: str) -> str:
             lines.append(f"class {node.name}{bases}:")
             doc = ast.get_docstring(node)
             if doc:
-                lines.append(f'    """{doc}"""')
+                lines.append(f'    {doc!r}')
             methods = [m for m in node.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))]
             if not methods:
                 lines.append("    pass")
@@ -82,7 +82,7 @@ def extract_python_ast_skeleton(code: str) -> str:
                     lines.append(f"    {m_pref}{m.name}({m_args}){m_ret}:")
                     m_doc = ast.get_docstring(m)
                     if m_doc:
-                        lines.append(f'        """{m_doc}"""')
+                        lines.append(f'        {m_doc!r}')
                     lines.append("        ...")
                     lines.append("")
             lines.append("")
