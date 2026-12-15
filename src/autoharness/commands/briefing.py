@@ -218,6 +218,10 @@ def _merge_brief_draft(args, task) -> None:
     if getattr(args, "patch", False):
         if not draft:
             raise HarnessError("no brief.draft.json found for --patch: submit a full `autoharness brief` first")
+        if args.verify and not args.verify_template:
+            draft.pop("verify_template", None)
+        elif args.verify_template and not args.verify:
+            draft.pop("verify", None)
         for field in _BRIEF_ALL_FIELDS:
             if getattr(args, field, None) is None and field in draft:
                 setattr(args, field, draft[field])
