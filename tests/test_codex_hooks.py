@@ -7,6 +7,15 @@ from pathlib import Path
 from autoharness import cli, hooks
 
 
+def test_mixed_chain_subcommand():
+    for tool, prefix in [("PowerShell", "Get-Command autoharness; "),
+                         ("Bash", "which autoharness; AUTOHARNESS_AGENT=codex ")]:
+        payload = {"command": prefix + "autoharness --agent codex init 'a\nb'\r\ngit status"}
+        assert hooks._is_autoharness_call(tool, payload)
+        assert hooks._autoharness_subcommand(tool, payload) == "init"
+        assert hooks._autoharness_words(tool, payload)[-1] == "a\nb"
+
+
 def test_codex_install_hook_project_and_user(tmp_path: Path, monkeypatch, capsys):
     # Preserve existing user hooks (e.g. SessionStart) when installing Codex hooks
     codex_dir = tmp_path / ".codex"
@@ -86,6 +95,9 @@ def test_codex_hook_supports_thread_id_and_pretool_gate(tmp_path: Path, monkeypa
         "git diff --output=out.patch",
         "git remote update",
         "git remote set-head origin -a",
+        "Get-Content .autoharness/integrity.key; autoharness status",
+        "autoharness status && echo hi",
+        "Get-Location | rm -rf x; git status",
         "rg foo && rm bar",
     ):
         monkeypatch.setattr(
@@ -110,6 +122,9 @@ def test_codex_hook_supports_thread_id_and_pretool_gate(tmp_path: Path, monkeypa
         ("Bash", "find src -name '*.py'"),
         ("PowerShell", "Get-Content README.md"),
         ("PowerShell", "Get-Content .agents/skills/autoharness/SKILL.md -Raw; autoharness --agent zcode init \"test\""),
+        ("PowerShell", "autoharness brief --goal \"review\"\ngit status --short; Get-ChildItem -Name; git log -6 --oneline"),
+        ("PowerShell", "Get-Location; Get-ChildItem -Force | Format-Table Name,Length; git status --short --branch"),
+        ("PowerShell", "Get-Content README.md | Select-String 'brief' -Context 0,10; Get-Command autoharness | Select-Object Source"),
         ("PowerShell", "Get-ChildItem src"),
         ("PowerShell", "Select-String -Pattern def src\\autoharness\\hooks.py"),
     ):
@@ -138,6 +153,20 @@ def test_codex_hook_supports_thread_id_and_pretool_gate(tmp_path: Path, monkeypa
     assert capsys.readouterr().out.strip() == ""
     assert hooks.session_state("codex-thread-qna").get("state") != "pending"
 
+    # 3c. Question containing an action verb still triggers pending gating
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(json.dumps({
+            "hook_event_name": "UserPromptSubmit",
+            "thread_id": "codex-thread-qna-work",
+            "prompt": "что думаешь о проекте, исправь баг в хуках пожалуйста",
+        })),
+    )
+    assert cli.main(["--project", str(tmp_path), "--agent", "codex", "hook"]) == 0
+    out_qna_work = json.loads(capsys.readouterr().out)
+    assert "autoharness" in out_qna_work["hookSpecificOutput"]["additionalContext"]
+    assert hooks.session_state("codex-thread-qna-work").get("state") == "pending"
+
     # 4. Foreign session cannot use read-only shell commands to bypass task handoff
     monkeypatch.setenv("CODEX_THREAD_ID", "codex-thread-owner")
     assert cli.main(["--project", str(tmp_path), "--agent", "codex", "init", "owner task"]) == 0
@@ -154,6 +183,13 @@ def test_codex_hook_supports_thread_id_and_pretool_gate(tmp_path: Path, monkeypa
     assert cli.main(["--project", str(tmp_path), "--agent", "codex", "hook"]) == 0
     out_foreign = json.loads(capsys.readouterr().out)
     assert out_foreign["hookSpecificOutput"]["permissionDecision"] == "deny"
+    for command in ("autoharness init example; git status", "autoharness teardown\r\ngit status",
+                    "Get-Command autoharness; git status", "autoharness status; git status"):
+        event = {"hook_event_name": "PreToolUse", "thread_id": "codex-thread-other",
+                 "tool_name": "PowerShell", "tool_input": {"command": command}}
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(event)))
+        assert cli.main(["--project", str(tmp_path), "--agent", "codex", "hook"]) == 0
+        assert json.loads(capsys.readouterr().out)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
     # 5. Stop event with Codex thread_id completes cleanly when no task is open
     monkeypatch.setattr(
