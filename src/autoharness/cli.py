@@ -177,6 +177,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("plan", help="suggest capabilities for a task (no side effects)")
     s.add_argument("task")
+    s = sub.add_parser("observe", help="read one tracked source file without taking ownership")
+    s.add_argument("path")
+    s.add_argument("--diff", action="store_true")
+    s.add_argument("--previous", help="compare against a prior SHA-256 version")
     s = sub.add_parser("init", help="start a task-scoped harness")
     s.add_argument("task")
     s.add_argument("--mode", choices=["light", "full", "reviewed", "auto"],
@@ -188,7 +192,11 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("mode", help="raise the active task: light to full, or to reviewed (requires a critic)")
     s.add_argument("value", choices=["full", "reviewed"])
     s = sub.add_parser("eval", help="record and compare measured task runs")
-    s.add_argument("action", choices=["record", "compare", "batch"])
+    s.add_argument("action", choices=["record", "compare", "batch", "blind"])
+    for field in ("baseline-runner", "harness-runner", "judge", "model"):
+        s.add_argument("--" + field)
+    s.add_argument("--token-budget", type=int)
+    s.add_argument("--simulation", action="store_true")
     s.add_argument("--case", help="same case name for baseline and harness runs")
     s.add_argument("--variant", choices=["baseline", "harness"])
     s.add_argument("--passed", choices=["yes", "no"])
@@ -588,6 +596,13 @@ def main(argv: list[str] | None = None) -> int:
     elif extra:
         parser.error(f"unrecognized arguments: {' '.join(extra)}")
     project = Project(Path(args.project).resolve(), args.agent)
+    if args.cmd == "observe":
+        from autoharness.scope import cmd_observe
+        try:
+            return cmd_observe(args, project, None)
+        except (HarnessError, ValueError, OSError) as exc:
+            print(json.dumps({"status": "error", "error": str(exc)}))
+            return 1
     started = time.monotonic()
     before = project.active_id()
     exit_code = 1
@@ -595,7 +610,7 @@ def main(argv: list[str] | None = None) -> int:
     ctx_tokens = errors_log.set_context(project.root, args.cmd, task_id=getattr(args, "task_id", None) or before)
     try:
         # the hook writes only session state in ~/.autoharness, and agy runs it outside the project
-        if (args.cmd == "gateway" and args.action == "serve") or (args.cmd == "eval" and args.action == "batch") \
+        if (args.cmd == "gateway" and args.action == "serve") or (args.cmd == "eval" and args.action in ("batch", "blind")) \
                 or args.cmd == "hook":
             catalog = None if args.cmd == "hook" else Catalog.load()
             exit_code = COMMANDS[args.cmd](args, project, catalog)
