@@ -6,7 +6,11 @@ All notable changes to AutoHarness are listed here. The format follows
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-15
+
 ### Added
+- **Opt-In Quality Controls, Adaptive Scope & Recovery** (`blind.py`, `probes.py`, `recovery.py`, `scope.py`, `docs/QUALITY_CONTROLS.md`):
+  - Blind paired evaluation (`blind.py`), runtime probes (`probes.py`), crash recovery (`recovery.py`), and explicit local scope adaptation (`scope.py`) with Windows inline Python verification support.
 - **Auto QA Core Hardening & UI Anti-Slop (#52, #53, #55)**:
   - `stencil.detect_ui_slop` (`stencil.py`, `evidence.py`): stdlib-only UI Anti-Slop audit for `.html`/`.htm`/`.css`/`.tsx`/`.jsx`/`.vue`/`.svelte` with 512 KB bounded reads (`_scan_ui_slop_file`), explicit `OSError` reporting, and surfacing in both `evidence.add` (`ui_slop` / `ui_slop_error`) and `evidence.critic_prompt`.
   - `verification.GUIDES["browser"]` (`verification.py`): stricter browser E2E QA gates requiring 0 `console` errors/`pageerror`, 0 HTTP `>= 500` responses, post-action state assertions, and resilient `get_by_role`/`get_by_test_id` locators.
