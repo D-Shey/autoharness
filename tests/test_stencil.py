@@ -264,3 +264,13 @@ def test_ast_skeleton_roundtrips_literal_docstrings():
     cls, func = tree.body
     for node in (cls, cls.body[1], func):
         assert ast.get_docstring(node) == doc
+
+
+def test_ast_skeleton_parses_actual_hooks_docstrings():
+    import ast
+    import inspect
+    from autoharness import hooks
+    source = Path(hooks.__file__).read_text(encoding="utf-8")
+    skeleton = ast.parse(stencil.extract_python_ast_skeleton(source))
+    extracted = {node.name: ast.get_docstring(node) for node in skeleton.body if isinstance(node, ast.FunctionDef)}
+    assert extracted["hook_command"] == inspect.cleandoc(hooks.hook_command.__doc__)

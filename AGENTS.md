@@ -35,3 +35,8 @@ Do NOT wait for the user to say "Use autoharness". Run it immediately:
    Before declaring any task done, request independent review via `autoharness critic`. Resolve all findings before `autoharness teardown`.
 </EXTREMELY_IMPORTANT>
 <!-- <<< autoharness:directives -->
+
+## Политика переноса из main
+
+Перед переносом изменений прочитать [docs/BACKPORT_POLICY.md](docs/BACKPORT_POLICY.md).
+По решению пользователя запрещено возвращать установки ранней сборки/отложенной полировки и ослабление подготовки или обязательного ревью из `2eb2b8d`, включая эквивалентные изменения из других коммитов. Этот коммит нельзя переносить целиком.
