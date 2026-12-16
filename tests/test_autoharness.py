@@ -1727,6 +1727,12 @@ def test_install_hook_merges_and_removes_cleanly(tmp_path, capsys):
     assert "PreToolUse" not in data["hooks"] and res["status"] == "removed"
 
 
+def test_hook_command_uses_forward_slashes_in_interpreter_path():
+    command = cli.hook_command()
+    assert command.endswith("-m autoharness hook")
+    assert "\\" not in command.split(" -m ", 1)[0]
+
+
 def test_bootstrap_skill_description_does_not_require_a_bare_setup():
     from importlib import resources
     text = resources.files("autoharness").joinpath("skill/SKILL.md").read_text("utf-8")

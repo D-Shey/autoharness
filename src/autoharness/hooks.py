@@ -1414,7 +1414,9 @@ def hook_command() -> str:
     """
     if os.name != "nt":
         return HOOK_COMMAND
-    exe = str(Path(sys.executable).resolve())
+    # Forward slashes: hooks run through a shell (bash in Claude Code on Windows), where a
+    # backslash is an escape character and `C:\Users\...` becomes `C:Users...`.
+    exe = Path(sys.executable).resolve().as_posix()
     if any(ch in exe for ch in ' \t"&<>()@^|'):
         exe = '"' + exe.replace('"', '""') + '"'
     return f"{exe} -m autoharness hook"
