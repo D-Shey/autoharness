@@ -6,6 +6,21 @@ All notable changes to AutoHarness are listed here. The format follows
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-27
+
+### Added
+- **vctx Lossless Demand Paging & KV-Cache Break-Even** (`compression.py`, `context_pruning.py`, `gateway.py`):
+  - Content-addressed `save_ref`/`read_ref` with strict `REF_ID_RE` (`^ref_[0-9a-f]{12}$`), streaming bounded line reads (`_MAX_REF_LINES = 500`), and atomic locked writes under `.autoharness/refs/`.
+  - Registered `harness_read_ref` MCP gateway tool (appended after `harness_elicit` for tool-prefix cache stability) with strict boundary validation and `ValueError`/`TypeError` handling.
+  - Added `evaluate_compaction_breakeven` (cloud $R \cdot c \cdot B > (w - c) \cdot S$ with 85% hard context guard, local 65% high-water mark) and optional deferred compaction preserving KV prefix cache.
+- **Over-Compliance & Silent Deletion Sentinel** (`evidence.py`, `lessons.py`, `commands/lifecycle.py`):
+  - Zero-token detection in `analyze_diff_residue` for unrequested removals of test functions, assertions, module-level public symbols, bulk data/fixture shrinkage, and full-file deletions (`+++ /dev/null`) without altering `residue_count`, surfaced in `add_diff` and `critic_prompt`.
+  - Project-scoped `lessons.relevant` with `_GENERIC_STEMS` noise filtering and skipping `insights` in `--mode light`.
+
+### Fixed
+- Fixed `context_pruning.compact_session_transcript` key mismatch (`compressed` → `compressed_text`).
+- Windows & agent hardening: forward slashes in Windows hook command paths (`851425f`), Windows inline Python assertion preservation (`a7b3716`), AST docstring literal escaping (`f0082d1`), Antigravity `ANTIGRAVITY_CONVERSATION_ID` detection (`2972433`), `brief --patch` verification-kind replacement (`4b477a9`), and Codex shell hook parsing backport (`50c7452`).
+
 ## [1.4.0] - 2026-12-15
 
 ### Added

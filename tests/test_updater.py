@@ -113,13 +113,13 @@ def test_check_for_updates_network_error(monkeypatch):
     assert res["update_available"] is False
 
 
-def test_version_bump_is_1_4_0():
-    """Verify that autoharness version is bumped to 1.4.0 in package and pyproject.toml."""
-    assert __version__ == "1.4.0"
+def test_version_bump_is_1_5_0():
+    """Verify that autoharness version is bumped to 1.5.0 in package and pyproject.toml."""
+    assert __version__ == "1.5.0"
     pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
     assert pyproject_path.is_file()
     text = pyproject_path.read_text("utf-8")
-    assert 'version = "1.4.0"' in text
+    assert 'version = "1.5.0"' in text
 
 
 def test_detect_install_mode(tmp_path: Path):
@@ -222,7 +222,7 @@ def test_cli_update_command(tmp_path: Path, monkeypatch, capsys):
 
 def test_gateway_harness_update_check_tool(tmp_path: Path, monkeypatch):
     fake_release = {
-        "tag_name": "v1.5.0",
+        "tag_name": "v9.9.0",
         "html_url": "https://github.com/D-Shey/autoharness",
         "body": "Big update",
     }
@@ -241,5 +241,5 @@ def test_gateway_harness_update_check_tool(tmp_path: Path, monkeypatch):
     assert not res.get("isError")
     parsed = json.loads(res["content"][0]["text"])
     assert parsed["status"] == "ok"
-    assert parsed["latest_version"] == "1.5.0"
+    assert parsed["latest_version"] == "9.9.0"
     assert parsed["update_available"] is True
