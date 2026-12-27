@@ -223,7 +223,7 @@ def cmd_init(args, project, catalog):
             result["next"] = REJECTED_NEXT + result["next"]
     if mode == "full" and "all_capabilities" in result and not result["suggested"]:
         result["next"] = "No keyword hints: pick capabilities from all_capabilities yourself. " + result["next"]
-    if known := lessons.relevant(args.task):
+    if mode != "light" and (known := lessons.relevant(args.task, project=project.root.name)):
         result["insights"] = known
         result["next"] = ("`insights` are conclusions earlier tasks reached (`confirmed`: by how many): apply the ones "
                           "that bear on this task, and if this task confirms one, `autoharness lesson add` it again. "

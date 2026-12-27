@@ -9,6 +9,8 @@ Compresses long command, test, build, and diff outputs by 70-95%:
 from __future__ import annotations
 
 import re
+import threading
+from pathlib import Path
 from typing import Any
 
 
@@ -178,11 +180,114 @@ def compress_generic(text: str, max_lines: int = 60) -> tuple[str, str]:
     return "\n".join(out_lines).strip(), summary
 
 
+REF_ID_RE = re.compile(r"^ref_[0-9a-f]{12}$")
+_REF_LOCK = threading.Lock()
+_MAX_REF_LINES = 500
+
+
+def save_ref(raw_text: str, project_root: str | Path | None = None) -> dict[str, Any]:
+    """Persist raw tool/log output atomically under .autoharness/refs/<ref_id>.log."""
+    import hashlib
+    import os
+    import tempfile
+
+    base_root = Path(project_root) if project_root else Path.cwd()
+    refs_dir = base_root / ".autoharness" / "refs"
+    refs_dir.mkdir(parents=True, exist_ok=True)
+
+    encoded = raw_text.encode("utf-8", errors="replace")
+    digest = hashlib.sha256(encoded).hexdigest()[:12]
+    ref_id = f"ref_{digest}"
+    ref_path = refs_dir / f"{ref_id}.log"
+
+    with _REF_LOCK:
+        if not ref_path.is_file():
+            fd, tmp_name = tempfile.mkstemp(dir=refs_dir, prefix=f".{ref_id}-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(encoded)
+                os.replace(tmp_name, ref_path)
+            finally:
+                if os.path.exists(tmp_name):
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+
+    total_lines = len(raw_text.splitlines()) or (1 if raw_text else 0)
+    total_chars = len(raw_text)
+    placeholder = (
+        f"[Paged out #{ref_id} | {total_lines} lines | {total_chars} chars — "
+        f"use harness_read_ref(ref_id='{ref_id}', start_line=1, end_line=80) to inspect]"
+    )
+    return {
+        "ref_id": ref_id,
+        "path": str(ref_path),
+        "total_lines": total_lines,
+        "total_chars": total_chars,
+        "placeholder": placeholder,
+    }
+
+
+def read_ref(
+    ref_id: str,
+    project_root: str | Path | None = None,
+    start_line: int = 1,
+    end_line: int | None = None,
+    max_lines: int = 200,
+) -> dict[str, Any]:
+    """Read a bounded slice of a previously paged-out ref by streaming lines from disk."""
+    if not isinstance(ref_id, str) or not REF_ID_RE.fullmatch(ref_id):
+        raise ValueError(f"Invalid ref_id: {ref_id!r}")
+
+    base_root = Path(project_root) if project_root else Path.cwd()
+    ref_path = base_root / ".autoharness" / "refs" / f"{ref_id}.log"
+    if not ref_path.is_file():
+        return {"status": "error", "error": f"Ref not found: {ref_id}"}
+
+    start = max(1, int(start_line))
+    limit = max(1, min(int(max_lines), _MAX_REF_LINES))
+    req_end = (
+        start + limit - 1
+        if end_line is None
+        else min(max(start, int(end_line)), start + _MAX_REF_LINES - 1)
+    )
+
+    selected: list[str] = []
+    total_lines = 0
+    with ref_path.open("r", encoding="utf-8", errors="replace") as f:
+        for idx, raw_line in enumerate(f, 1):
+            total_lines = idx
+            if start <= idx <= req_end:
+                selected.append(raw_line.rstrip("\r\n"))
+
+    end = min(total_lines, req_end)
+    if total_lines == 0 or start > total_lines:
+        return {
+            "status": "ok",
+            "ref_id": ref_id,
+            "total_lines": total_lines,
+            "start_line": start,
+            "end_line": max(0, end),
+            "has_more": False,
+            "content": "",
+        }
+
+    return {
+        "status": "ok",
+        "ref_id": ref_id,
+        "total_lines": total_lines,
+        "start_line": start,
+        "end_line": end,
+        "has_more": end < total_lines,
+        "content": "\n".join(selected),
+    }
+
+
 def save_raw_log(raw_text: str, project_root: str | None = None, prefix: str = "skim") -> str:
     """Save full uncompressed output to disk (.autoharness/logs/) for cascading retrieval."""
     import hashlib
     import time
-    from pathlib import Path
 
     if project_root:
         base_dir = Path(project_root) / ".autoharness" / "logs"
@@ -227,8 +332,10 @@ def compress_output(
     ratio = max(0.0, round(1.0 - (comp_chars / max(1, orig_chars)), 4))
 
     raw_log_path = None
+    ref_info = None
     if save_raw:
         raw_log_path = save_raw_log(raw_text, project_root=save_dir)
+        ref_info = save_ref(raw_text, project_root=save_dir)
 
     result: dict[str, Any] = {
         "kind": detected_kind,
@@ -243,13 +350,15 @@ def compress_output(
     }
     if raw_log_path:
         result["raw_log_path"] = raw_log_path
+    if ref_info:
+        result["ref_id"] = ref_info["ref_id"]
+        result["ref_placeholder"] = ref_info["placeholder"]
 
     return result
 
 
 def format_compressed_report(result: dict[str, Any]) -> str:
     """Format compressed result into human-readable Markdown outline."""
-    from pathlib import Path
     kind = result.get("kind", "generic")
     ratio = result.get("percent_saved", "0%")
     summary = result.get("summary", "")
@@ -272,6 +381,8 @@ def format_compressed_report(result: dict[str, Any]) -> str:
     if raw_log:
         raw_p = Path(raw_log)
         lines.append(f"- **Full Uncompressed Log:** [{raw_p.name}](file:///{raw_p.as_posix()})")
+    if result.get("ref_id"):
+        lines.append(f"- **Paged Ref:** `{result['ref_id']}` (lossless slice via `harness_read_ref`)")
     lines.extend([
         "",
         "## Compressed Stream",

@@ -187,6 +187,9 @@ META_TOOLS = [
          "epoch_size": {"type": "integer", "description": "Number of steps per epoch condensation bucket (default: 10)."},
          "anchor_steps": {"type": "integer", "description": "Number of initial anchor steps (system prompt / initial goal) preserved 100% verbatim for KV-cache prefix stability (AP-5, default: 1)."},
          "save_disk": {"type": "boolean", "description": "Persist full and compact transcripts to .autoharness/folded/ (default: true)."},
+         "respect_kv_breakeven": {"type": "boolean", "description": "Defer compaction if KV-cache recompute penalty exceeds projected savings (default: false)."},
+         "remaining_turns": {"type": "integer", "description": "Estimated remaining turns for KV-cache break-even math (default: 8)."},
+         "cost_mode": {"type": "string", "enum": ["cloud", "local"], "description": "KV-cache cost model: cloud (price break-even) or local (65% high-water mark)."},
          "raw_json": {"type": "boolean", "description": "Return structured JSON with statistics instead of formatted Markdown outline."}},
          "required": []}},
     {"name": "harness_check_prompt_cache",
@@ -251,6 +254,14 @@ META_TOOLS = [
          "message": {"type": "string", "description": "Prompt shown to the user."},
          "requestedSchema": {"type": "object", "description": "JSON Schema describing the requested fields."}},
                      "required": ["message"]}},
+    {"name": "harness_read_ref",
+     "description": "Read a bounded line slice of a paged-out tool/log output saved under .autoharness/refs/ by its ref_id (lossless demand paging without busting prefix cache).",
+     "inputSchema": {"type": "object", "properties": {
+         "ref_id": {"type": "string", "description": "Content-addressed reference ID (e.g. ref_a1b2c3d4e5f6)."},
+         "start_line": {"type": "integer", "description": "1-based starting line number (default: 1)."},
+         "end_line": {"type": "integer", "description": "1-based inclusive ending line number."},
+         "max_lines": {"type": "integer", "description": "Maximum lines to return when end_line is omitted (default: 200, max: 500)."}},
+         "required": ["ref_id"]}},
 ]
 STARTUP_WAIT = 30.0  # seconds a call waits for a server that is still starting
 LIST_CHANGED = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
@@ -757,7 +768,7 @@ class Gateway:
             "harness_permissions_status", "harness_permissions_enable", "harness_compress_output",
             "harness_sentinel_verify", "harness_sentinel_snapshot", "harness_sentinel_rollback",
             "harness_compact_session", "harness_session_status", "harness_openspec_status",
-            "harness_openspec_sync", "harness_ontology", "harness_truth_audit",
+            "harness_openspec_sync", "harness_ontology", "harness_truth_audit", "harness_read_ref",
         }
         if self.project and (name in file_tools or name.startswith("harness_swarm_")):
             self._safe_project_path(".autoharness", recursive=True)
@@ -765,6 +776,12 @@ class Gateway:
             args["path"] = str(self._safe_project_path(args.get("path") or ".", recursive=True))
         elif name == "harness_slots" and args.get("action") == "diff" and args.get("target"):
             args["target"] = str(self._safe_project_path(args["target"]))
+        elif name == "harness_read_ref":
+            from autoharness import compression
+            ref_id = str(args.get("ref_id") or "")
+            if not compression.REF_ID_RE.fullmatch(ref_id):
+                raise ValueError(f"Path outside project boundary: invalid ref_id {ref_id!r}")
+            self._safe_project_path(Path(".autoharness/refs") / f"{ref_id}.log")
         elif name in {"harness_swarm_status", "harness_swarm_run", "harness_swarm_verify", "harness_swarm_receipts"} and args.get("plan_id"):
             value = str(args["plan_id"])
             direct = self._safe_project_path(value)
@@ -841,6 +858,7 @@ class Gateway:
         "harness_sentinel_snapshot": "_handle_sentinel_snapshot",
         "harness_sentinel_rollback": "_handle_sentinel_rollback",
         "harness_compact_session": "_handle_compact_session",
+        "harness_read_ref": "_handle_read_ref",
         "harness_check_prompt_cache": "_handle_check_prompt_cache",
         "harness_session_status": "_handle_session_status",
         "harness_circuit_status": "_handle_circuit_status",
@@ -1288,11 +1306,39 @@ class Gateway:
             keep_last=keep_last,
             epoch_size=epoch_size,
             anchor_steps=anchor_steps,
-            save_disk=save_disk
+            save_disk=save_disk,
+            respect_kv_breakeven=bool(args.get("respect_kv_breakeven", False)),
+            remaining_turns=int(args.get("remaining_turns", 8)),
+            cost_mode=str(args.get("cost_mode", "cloud")),
         )
         if raw_json:
             return _text(json.dumps(res, indent=2, ensure_ascii=False))
         return _text(context_pruning.format_compaction_report(res))
+
+    def _handle_read_ref(self, args: dict) -> dict:
+        if not self.project:
+            return _text("No project root configured for ref reading.", error=True)
+        from autoharness import compression
+        ref_id = str(args.get("ref_id") or "")
+        try:
+            start_line = int(args.get("start_line") or 1)
+            end_line = int(args["end_line"]) if args.get("end_line") is not None else None
+            max_lines = int(args.get("max_lines") or 200)
+        except (ValueError, TypeError) as e:
+            return _text(f"Invalid line range argument: {e}", error=True)
+        try:
+            res = compression.read_ref(
+                ref_id,
+                project_root=self.project,
+                start_line=start_line,
+                end_line=end_line,
+                max_lines=max_lines,
+            )
+        except ValueError as e:
+            return _text(str(e), error=True)
+        if res.get("status") == "error":
+            return _text(res.get("error", "Ref not found"), error=True)
+        return _text(json.dumps(res, indent=2, ensure_ascii=False))
 
     def _handle_check_prompt_cache(self, args: dict) -> dict:
         from autoharness import context_pruning

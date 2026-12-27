@@ -240,13 +240,30 @@ def _insight_stems(item: dict) -> set[str]:
     return res
 
 
-def relevant(task_text: str) -> list[dict]:
-    """Insights not yet in a skill that share words with the task, the most confirmed first."""
+_GENERIC_STEMS = {
+    "run", "test", "file", "task", "agent", "check", "code", "use", "work", "add", "fix", "set", "get", "make",
+}
+
+
+def relevant(task_text: str, project: str | None = None) -> list[dict]:
+    """Insights not yet in a skill that share meaningful words with the task, preferring the same project."""
     words = text.stems(task_text)
-    hits = [(len(words & _insight_stems(i)), i) for i in insights() if not i.get("skill")]
-    hits = [(n, i) for n, i in hits if n >= 2]
-    hits.sort(key=lambda p: (p[1]["confirmed"], p[0]), reverse=True)
-    return [{"id": i["id"], "text": i["text"], "confirmed": i["confirmed"]} for _, i in hits[:SHOWN]]
+    scored: list[tuple[tuple[bool, int, int], dict]] = []
+    for i in insights():
+        if i.get("skill"):
+            continue
+        shared = words & _insight_stems(i)
+        if len(shared) < 2:
+            continue
+        if len(shared) == 2 and not (shared - _GENERIC_STEMS):
+            continue
+        same_project = bool(project) and project in (i.get("projects") or [])
+        if project and not same_project:
+            if not (i.get("confirmed", 0) >= 2 and len(shared) >= 3):
+                continue
+        scored.append(((same_project, i.get("confirmed", 0), len(shared)), i))
+    scored.sort(key=lambda p: p[0], reverse=True)
+    return [{"id": i["id"], "text": i["text"], "confirmed": i["confirmed"]} for _, i in scored[:SHOWN]]
 
 
 def ripe() -> list[dict]:

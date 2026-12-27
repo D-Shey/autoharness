@@ -473,18 +473,52 @@ _DRA_DEBUG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+_PY_TEST_DEF_RE = re.compile(r"^\s*(?:async\s+)?def\s+(test_[A-Za-z0-9_]+)\s*\(")
+_JS_TEST_DEF_RE = re.compile(r"^\s*(?:test|it)\s*\(\s*(['\"`])(.+?)\1")
+_PY_PUBLIC_SYM_RE = re.compile(r"^(?:async\s+)?(?:def|class)\s+([A-Za-z][A-Za-z0-9_]*)\b")
+_ASSERT_LINE_RE = re.compile(r"\bassert\s+|\.assertEqual\s*\(|\bexpect\s*\(")
+_DATA_SUFFIXES = {".json", ".jsonl", ".yaml", ".yml", ".csv", ".tsv", ".sql"}
+
+
+def _is_test_path(path_str: str) -> bool:
+    name = Path(path_str).name.lower()
+    return (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+        or name.endswith(".test.ts")
+        or name.endswith(".test.js")
+        or name.endswith(".spec.ts")
+        or name.endswith(".spec.js")
+    )
+
+
+def _is_data_path(path_str: str) -> bool:
+    p = Path(path_str)
+    low = path_str.lower()
+    return p.suffix.lower() in _DATA_SUFFIXES or any(tok in low for tok in ("fixture", "/data/", "\\data\\", "seed"))
+
+
 def analyze_diff_residue(patch: bytes | str) -> dict[str, Any]:
-    """Detect over-edit & debug residue in unified diff hunks (DRA, arXiv:2611.34875v1)."""
+    """Detect over-edit, debug residue, and silent deletions in unified diff hunks (DRA + over-compliance guard)."""
     text = patch.decode("utf-8", errors="replace") if isinstance(patch, bytes) else patch
     findings: list[dict[str, Any]] = []
+    silent_deletions: list[dict[str, Any]] = []
     file_changes: dict[str, tuple[list[str], list[str]]] = {}
     current_file = "<unknown>"
+    prev_old_file = "<unknown>"
     line_no = 0
 
     for raw_line in text.splitlines():
+        if raw_line.startswith("--- "):
+            old_target = raw_line[4:].strip()
+            prev_old_file = old_target[2:] if old_target.startswith("a/") else old_target
+            continue
         if raw_line.startswith("+++ "):
             target = raw_line[4:].strip()
-            current_file = target[2:] if target.startswith("b/") else target
+            if target == "/dev/null" and prev_old_file not in ("<unknown>", "/dev/null"):
+                current_file = prev_old_file
+            else:
+                current_file = target[2:] if target.startswith("b/") else target
             file_changes.setdefault(current_file, ([], []))
             continue
         if raw_line.startswith("@@ "):
@@ -518,10 +552,73 @@ def analyze_diff_residue(patch: bytes | str) -> dict[str, Any]:
     for fname in whitespace_only_files:
         findings.append({"file": fname, "line": 0, "kind": "whitespace_only_diff", "snippet": "Only whitespace/formatting changed."})
 
+    # Silent Deletion / Over-Compliance Sentinel (zero-token, does not alter residue_count)
+    for fname, (adds, dels) in file_changes.items():
+        if fname in ("<unknown>", "/dev/null") or not dels:
+            continue
+        if _is_test_path(fname):
+            added_tests = {m.group(1) for a in adds if (m := _PY_TEST_DEF_RE.match(a))}
+            added_tests |= {m.group(2) for a in adds if (m := _JS_TEST_DEF_RE.match(a))}
+            removed_tests: list[str] = []
+            for d in dels:
+                if m := _PY_TEST_DEF_RE.match(d):
+                    if m.group(1) not in added_tests and m.group(1) not in removed_tests:
+                        removed_tests.append(m.group(1))
+                elif m := _JS_TEST_DEF_RE.match(d):
+                    if m.group(2) not in added_tests and m.group(2) not in removed_tests:
+                        removed_tests.append(m.group(2))
+            for tname in removed_tests:
+                silent_deletions.append({
+                    "file": fname,
+                    "kind": "deleted_test_function",
+                    "symbol": tname,
+                    "snippet": f"test `{tname}` removed without re-declaration",
+                })
+            removed_asserts = sum(1 for d in dels if _ASSERT_LINE_RE.search(d))
+            added_asserts = sum(1 for a in adds if _ASSERT_LINE_RE.search(a))
+            if (removed_asserts - added_asserts >= 2) or (removed_asserts >= 1 and added_asserts == 0):
+                silent_deletions.append({
+                    "file": fname,
+                    "kind": "net_assertion_drop",
+                    "symbol": f"-{removed_asserts}/+{added_asserts}",
+                    "snippet": f"assertions dropped ({removed_asserts} removed vs {added_asserts} added)",
+                })
+        elif fname.endswith(".py"):
+            added_syms = {
+                m.group(1) for a in adds
+                if (m := _PY_PUBLIC_SYM_RE.match(a)) and not m.group(1).startswith("_")
+            }
+            seen_del: set[str] = set()
+            for d in dels:
+                m = _PY_PUBLIC_SYM_RE.match(d)
+                if m and not m.group(1).startswith("_"):
+                    sym = m.group(1)
+                    if sym not in added_syms and sym not in seen_del:
+                        seen_del.add(sym)
+                        silent_deletions.append({
+                            "file": fname,
+                            "kind": "deleted_public_symbol",
+                            "symbol": sym,
+                            "snippet": f"public symbol `{sym}` removed without re-declaration",
+                        })
+
+        if _is_data_path(fname):
+            nonempty_dels = sum(1 for d in dels if d.strip())
+            nonempty_adds = sum(1 for a in adds if a.strip())
+            if nonempty_dels >= 10 and nonempty_dels >= 3 * max(1, nonempty_adds):
+                silent_deletions.append({
+                    "file": fname,
+                    "kind": "bulk_data_shrinkage",
+                    "symbol": f"-{nonempty_dels}/+{nonempty_adds}",
+                    "snippet": f"data/fixture shrunk ({nonempty_dels} lines removed vs {nonempty_adds} added)",
+                })
+
     return {
         "residue_count": len(findings),
         "findings": findings,
         "whitespace_only_files": whitespace_only_files,
+        "silent_deletions": silent_deletions,
+        "silent_deletion_count": len(silent_deletions),
     }
 
 
@@ -569,6 +666,9 @@ def add_diff(task: Task, root: Path, base: str = "HEAD", note: str = "") -> dict
     if residue["residue_count"] > 0:
         extra_data["diff_residue"] = residue["findings"]
         extra_data["diff_residue_count"] = residue["residue_count"]
+    if residue.get("silent_deletion_count", 0) > 0:
+        extra_data["silent_deletions"] = residue["silent_deletions"]
+        extra_data["silent_deletion_count"] = residue["silent_deletion_count"]
     if nested:
         extra_data["skipped_nested"] = nested
 
@@ -1670,6 +1770,13 @@ the whole worse, that is a difference of its own. Then give your full list as be
                         + (f" HOLLOW: {r.get('hollow_reason')}" if r.get("hollow_check") else "")
                         + ("" if r.get("memoized_from") else _skim_block(r))
                         for r in ran) + "\n" + RUNS_ASK)
+    silent_dels = result.get("silent_deletions") or []
+    if silent_dels:
+        focused += (
+            "\nSilent Deletion Sentinel (unrequested removals detected in diff — verify each against brief):\n"
+            + "\n".join(f"- {d.get('file')} [{d.get('kind')}]: {d.get('snippet')}" for d in silent_dels[:12])
+            + "\n"
+        )
     settled_points = [p for r in critics for p in r.get("settled", [])]
     if settled_points:
         focused += ("\nEarlier critics settled these disputed points from measurements in the files. Do not raise "
@@ -1732,6 +1839,7 @@ Any change tagged HINDERS must also appear as a blocking or major difference in 
 Devil's Advocate & Counter-Evidence Check:
 - Name at least one concrete silent failure mode, edge case, or hidden dependency that passing tests alone would not catch.
 - Call out MISSING counter-evidence (what check or real-state verification was skipped or only mocked).
+- Over-Compliance & Silent Deletion Check: verify the author did NOT silently delete valid tests, assertions, public symbols, or fixture/data rows due to self-imposed restrictions or over-compliance with incidental remarks. Any unrequested deletion is at least major.
 - Under a heading "Fragile Assumptions", list the riskiest unverified assumptions this implementation depends on (or "none").
 """
     # KV-Cache Prefix Pinning: keep invariant rules & brief contract in the static prefix,

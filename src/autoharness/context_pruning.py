@@ -97,6 +97,71 @@ def format_folded_context(task_info: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def evaluate_compaction_breakeven(
+    cold_evictable_tokens: int,
+    suffix_tokens: int,
+    remaining_turns: int = 8,
+    cache_read_cost: float = 0.1,
+    cache_write_cost: float = 1.25,
+    mode: str = "cloud",
+    context_used_tokens: int = 0,
+    context_limit_tokens: int = 200_000,
+    local_high_water: float = 0.65,
+) -> dict[str, Any]:
+    """Evaluate whether compacting now saves more than the KV-cache invalidation penalty.
+
+    Cloud mode: R * c * B > (w - c) * S, with a hard guard at >= 85% of context limit.
+    Local mode: trigger compaction at >= local_high_water (default 65%) utilization.
+    """
+    cold = max(0, int(cold_evictable_tokens))
+    suffix = max(0, int(suffix_tokens))
+    rem = max(0, int(remaining_turns))
+    used = max(0, int(context_used_tokens))
+    limit = max(1, int(context_limit_tokens)) if context_limit_tokens else 200_000
+
+    if mode == "local":
+        utilization = used / limit
+        should = utilization >= local_high_water
+        reason = (
+            f"local utilization {utilization:.1%} >= {local_high_water:.0%} high-water mark"
+            if should
+            else f"local utilization {utilization:.1%} < {local_high_water:.0%} high-water mark"
+        )
+        return {
+            "should_compact": should,
+            "mode": "local",
+            "reason": reason,
+            "utilization": round(utilization, 4),
+            "projected_savings": float(cold),
+            "recompute_penalty": 0.0,
+            "net_benefit": float(cold),
+            "cold_evictable_tokens": cold,
+            "suffix_tokens": suffix,
+        }
+
+    projected_savings = rem * float(cache_read_cost) * cold
+    recompute_penalty = max(0.0, float(cache_write_cost) - float(cache_read_cost)) * suffix
+    net_benefit = projected_savings - recompute_penalty
+    hard_guard = context_limit_tokens > 0 and used >= int(limit * 0.85)
+    should = (cold > 0 and projected_savings > recompute_penalty) or hard_guard
+    if hard_guard:
+        reason = f"hard context guard triggered ({used}/{limit} tokens >= 85%)"
+    elif should:
+        reason = f"KV break-even met (savings {projected_savings:.2f} > penalty {recompute_penalty:.2f})"
+    else:
+        reason = f"deferred to preserve KV prefix cache (savings {projected_savings:.2f} <= penalty {recompute_penalty:.2f})"
+    return {
+        "should_compact": should,
+        "mode": "cloud",
+        "reason": reason,
+        "projected_savings": round(projected_savings, 4),
+        "recompute_penalty": round(recompute_penalty, 4),
+        "net_benefit": round(net_benefit, 4),
+        "cold_evictable_tokens": cold,
+        "suffix_tokens": suffix,
+    }
+
+
 def compact_session_transcript(
     transcript_source: str | Path | list[dict[str, Any]],
     project_root: Path | None = None,
@@ -105,6 +170,12 @@ def compact_session_transcript(
     epoch_size: int = 10,
     anchor_steps: int = 1,
     save_disk: bool = True,
+    respect_kv_breakeven: bool = False,
+    remaining_turns: int = 8,
+    cache_read_cost: float = 0.1,
+    cache_write_cost: float = 1.25,
+    cost_mode: str = "cloud",
+    context_limit_tokens: int = 200_000,
 ) -> dict[str, Any]:
     """Perform multi-tiered layered compaction over an agent session transcript.
 
@@ -169,6 +240,7 @@ def compact_session_transcript(
     epoch_cutoff = max(actual_anchor, distill_cutoff - epoch_size) if (distill_cutoff - actual_anchor) > epoch_size else actual_anchor
 
     compact_steps: list[dict[str, Any]] = []
+    pending_refs: list[tuple[dict[str, Any], str]] = []
 
     # Tier Anchor: Prompt Cache Anchor Invariant (AP-5)
     # The first `actual_anchor` step(s) (system prompt / initial user goal) are kept 100% verbatim
@@ -213,7 +285,9 @@ def compact_session_transcript(
         # Compress large tool execution outputs or logs
         if len(content) > 300:
             comp_res = compression.compress_output(content, max_lines=15, save_raw=False)
-            distilled_content = comp_res.get("compressed", content[:300] + "... [compressed]")
+            distilled_content = comp_res.get("compressed_text") or comp_res.get("compressed") or (content[:300] + "... [compressed]")
+            if save_disk and project_root:
+                pending_refs.append((step, content))
             step["content"] = distilled_content
             step["uncompressed_chars"] = len(content)
             step["compressed_ratio"] = comp_res.get("compression_ratio", 0.0)
@@ -236,6 +310,52 @@ def compact_session_transcript(
     compact_dump = json.dumps(compact_steps, ensure_ascii=False)
     compact_chars = len(compact_dump)
     compact_tokens = _estimate_tokens(compact_dump)
+
+    suffix_raw = json.dumps(raw_steps[distill_cutoff:], ensure_ascii=False)
+    suffix_tokens = _estimate_tokens(suffix_raw) if total_steps > distill_cutoff else 0
+    real_saved_tokens = max(0, orig_tokens - compact_tokens)
+    kv_eval = evaluate_compaction_breakeven(
+        cold_evictable_tokens=real_saved_tokens,
+        suffix_tokens=suffix_tokens,
+        remaining_turns=remaining_turns,
+        cache_read_cost=cache_read_cost,
+        cache_write_cost=cache_write_cost,
+        mode=cost_mode,
+        context_used_tokens=orig_tokens,
+        context_limit_tokens=context_limit_tokens,
+    )
+    if respect_kv_breakeven and not kv_eval["should_compact"]:
+        return {
+            "status": "deferred",
+            "deferred_reason": kv_eval["reason"],
+            "session_id": session_id,
+            "timestamp": now_str,
+            "original_steps": total_steps,
+            "compact_steps": total_steps,
+            "original_chars": orig_chars,
+            "compact_chars": orig_chars,
+            "estimated_original_tokens": orig_tokens,
+            "estimated_compact_tokens": orig_tokens,
+            "tokens_saved": 0,
+            "compression_ratio": 0.0,
+            "kv_breakeven": kv_eval,
+            "prompt_cache_status": {
+                "anchor_preserved": actual_anchor > 0,
+                "anchor_steps": actual_anchor,
+                "kv_cache_aligned": True,
+            },
+            "steps": raw_steps,
+        }
+
+    if pending_refs and save_disk and project_root:
+        for step, orig_content in pending_refs:
+            ref_info = compression.save_ref(orig_content, project_root=project_root)
+            step["ref_id"] = ref_info["ref_id"]
+            step["content"] = f"{step['content']}\n{ref_info['placeholder']}"
+        compact_dump = json.dumps(compact_steps, ensure_ascii=False)
+        compact_chars = len(compact_dump)
+        compact_tokens = _estimate_tokens(compact_dump)
+
     ratio = round((1.0 - (compact_chars / orig_chars)) * 100, 2) if orig_chars > 0 else 0.0
 
     result: dict[str, Any] = {
@@ -261,6 +381,7 @@ def compact_session_transcript(
             "anchor_steps": actual_anchor,
             "kv_cache_aligned": True,
         },
+        "kv_breakeven": kv_eval,
         "steps": compact_steps,
     }
 
@@ -436,6 +557,17 @@ def format_compaction_report(res: dict[str, Any]) -> str:
     """Format session compaction result into human-readable Markdown report."""
     if res.get("status") == "error":
         return f"# Session Compaction Error\n\n- **Error:** {res.get('error')}"
+    if res.get("status") == "deferred":
+        kv = res.get("kv_breakeven") or {}
+        return "\n".join([
+            f"# Session Compaction Deferred: `{res.get('session_id', 'unknown')}`",
+            "",
+            f"- **Reason:** {res.get('deferred_reason') or kv.get('reason') or 'KV-cache break-even not met'}",
+            f"- **Projected Savings:** {kv.get('projected_savings', 0.0)}",
+            f"- **Recompute Penalty:** {kv.get('recompute_penalty', 0.0)}",
+            f"- **Net Benefit:** {kv.get('net_benefit', 0.0)}",
+            "- **Prefix Cache Preserved:** `True` (Monotonic Prefix Invariance)",
+        ])
 
     sid = res.get("session_id", "unknown")
     ratio = res.get("compression_ratio", 0.0)
