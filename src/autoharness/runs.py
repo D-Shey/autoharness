@@ -1107,6 +1107,7 @@ def summary(task: Task) -> dict:
     """What was actually checked, kept apart from what was only reported."""
     info, root = task.info(), task.project.root
     ran = []
+    run_purposes: list[set[str]] = []
     changed = changed_after_failing(info.get("runs", []))
     # the latest critic's word on each run: one it found empty no longer counts for its item
     judged: dict[str, str] = {}
@@ -1116,7 +1117,9 @@ def summary(task: Task) -> dict:
     rejected = rejected_links(info, sources)
     for r in info.get("runs", []):
         fresh = is_fresh(r, root)
-        empty = any((sources[r["n"]], p) in rejected for p in parse_purposes(r.get("for", "")) or [""])
+        purposes = set(parse_purposes(r.get("for", "")))
+        run_purposes.append(purposes)
+        empty = any((sources[r["n"]], p) in rejected for p in purposes or {""})
         critic_approved = judged.get(str(r["n"])) == "checks"
         hollow = bool(r.get("hollow_check")) and not critic_approved
         ran.append({"n": r["n"], "command": r["command"], "for": r.get("for", ""),
@@ -1150,7 +1153,7 @@ def summary(task: Task) -> dict:
     items = []
     for item in brief_items(info.get("brief", {})):
         targets = {item["id"]} | ({PRESERVE} if item["id"].startswith("P") else set())
-        runs = [r for r in ran if targets & set(parse_purposes(r.get("for", "")))]
+        runs = [r for r, purposes in zip(ran, run_purposes, strict=True) if targets & purposes]
         good = [r for r in runs[-1:] if r["passed"] and r["code"] != "stale" and not r.get("not_a_check") and not r.get("hollow_check")]
         items.append({"id": item["id"], "text": item["text"],
                       "run": f"run #{good[-1]['n']} passed" if good else

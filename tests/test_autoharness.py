@@ -1729,6 +1729,9 @@ def test_install_hook_merges_and_removes_cleanly(tmp_path, capsys):
 
 def test_hook_command_uses_forward_slashes_in_interpreter_path():
     command = cli.hook_command()
+    if os.name != "nt":
+        assert command == "autoharness hook"
+        return
     assert command.endswith("-m autoharness hook")
     assert "\\" not in command.split(" -m ", 1)[0]
 
